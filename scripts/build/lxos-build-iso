@@ -18,6 +18,7 @@ Options:
   --with-sudo       Explicitly allow non-interactive sudo for `lb build`
   --force           Overwrite an existing ISO in the output directory
   --build-id ID     Explicit unique build ID (default: generated at freeze time)
+  --identity PATH   Reuse a caller-frozen identity (CI execution evidence binding)
   --experimental    Diagnostic build from a dirty tree; NEVER releasable
 
 Before any configuration or build step, an immutable build-identity.json is
@@ -34,6 +35,7 @@ VERBOSE=0
 WITH_SUDO=0
 FORCE=0
 BUILD_ID=""
+IDENTITY_INPUT=""
 EXPERIMENTAL=0
 
 while [[ $# -gt 0 ]]; do
@@ -45,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         --with-sudo) WITH_SUDO=1; shift ;;
         --force) FORCE=1; shift ;;
         --build-id) BUILD_ID="$2"; shift 2 ;;
+        --identity) IDENTITY_INPUT="$2"; shift 2 ;;
         --experimental) EXPERIMENTAL=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; lxos_die "unknown option: $1" ;;
@@ -81,11 +84,23 @@ BUILD_TYPE="trusted"
 [[ "$EXPERIMENTAL" -eq 1 ]] && BUILD_TYPE="experimental"
 [[ -n "$BUILD_ID" ]] || BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-${COMMIT:0:8}-$(printf '%04x' "${RANDOM}")"
 IDENTITY_FILE="${OUTPUT_DIR}/build-identity.json"
-python3 "${ROOT}/tools/build_identity.py" freeze \
-    --root "$ROOT" \
-    --build-id "$BUILD_ID" \
-    --build-type "$BUILD_TYPE" \
-    --output "$IDENTITY_FILE" >>"$LOG"
+if [[ -n "$IDENTITY_INPUT" ]]; then
+    # A caller (CI) froze identity before starting the build so that execution
+    # evidence can bind the same immutable record. Revalidate, never rewrite.
+    [[ -f "$IDENTITY_INPUT" ]] || lxos_die "identity file not found: $IDENTITY_INPUT"
+    python3 "${ROOT}/tools/build_identity.py" verify \
+        --root "$ROOT" --identity "$IDENTITY_INPUT" --no-strict >>"$LOG" \
+        || lxos_die "pre-frozen identity is no longer valid"
+    IDENTITY_FILE="$IDENTITY_INPUT"
+    BUILD_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["build_id"])' "$IDENTITY_FILE")"
+    BUILD_TYPE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["build_type"])' "$IDENTITY_FILE")"
+else
+    python3 "${ROOT}/tools/build_identity.py" freeze \
+        --root "$ROOT" \
+        --build-id "$BUILD_ID" \
+        --build-type "$BUILD_TYPE" \
+        --output "$IDENTITY_FILE" >>"$LOG"
+fi
 FROZEN_COMMIT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "$IDENTITY_FILE")"
 FROZEN_AT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["frozen_at_utc"])' "$IDENTITY_FILE")"
 touch "${OUTPUT_DIR}/.build-start-marker"

@@ -17,7 +17,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +30,11 @@ BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$")
 PASS = "PASS"
 FAIL = "FAIL"
 NOT_VERIFIED = "NOT VERIFIED"
+NOT_APPLICABLE = "NOT_APPLICABLE"
 
-IDENTITY_SCHEMA_VERSION = 1
+IDENTITY_SCHEMA_VERSION = 2
+RACE_SETTLE_SECONDS = 0.05
+HASHABLE_FILE_LIMIT = 8 * 1024 * 1024
 
 REQUIRED_FIELDS: tuple[str, ...] = (
     "schema_version",
@@ -39,6 +44,13 @@ REQUIRED_FIELDS: tuple[str, ...] = (
     "source_commit",
     "source_dirty",
     "source_tree_hash",
+    "tracked_delta_hash",
+    "untracked_file_count",
+    "untracked_content_hash",
+    "ignored_file_count",
+    "ignored_disclosure_hash",
+    "submodule_hash",
+    "file_mode_hash",
     "build_config_hash",
     "source_date_epoch",
     "ci_provider",
@@ -67,6 +79,10 @@ BUILD_CONFIG_PATHS: tuple[str, ...] = (
 
 class IdentityError(RuntimeError):
     """Raised when a trustworthy identity cannot be established."""
+
+
+class IdentityRaceError(IdentityError):
+    """Raised when the source tree changes while its identity is being frozen."""
 
 
 class DirtyWorkspaceError(IdentityError):
@@ -119,27 +135,162 @@ def git_tree_hash(root: Path) -> str:
     return str(_run_git(root, "rev-parse", "HEAD^{tree}"))
 
 
-def source_tree_hash(root: Path) -> str:
-    """Hash the committed tree plus any uncommitted/untacked delta.
+def git_status_entries(root: Path) -> list[tuple[str, str]]:
+    """Null-separated porcelain entries; handles quoted/renamed paths safely."""
+    raw = _run_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", binary=True)
+    if not isinstance(raw, bytes):
+        raw = raw.encode("utf-8")
+    entries: list[tuple[str, str]] = []
+    parts = raw.split(b"\0")
+    index = 0
+    while index < len(parts):
+        token = parts[index]
+        index += 1
+        if not token:
+            continue
+        code = token[:2].decode("ascii", "replace")
+        path = token[3:].decode("utf-8", "surrogateescape")
+        entries.append((code, path))
+        if code.startswith("R") or code.startswith("C"):
+            index += 1  # skip the rename/copy source recorded after the target
+    return sorted(entries, key=lambda item: item[1])
 
-    A clean tree yields the committed tree hash.  A dirty tree yields a
-    deterministic digest that includes the binary diff and the porcelain
-    status (which also covers untracked files).  Nothing is written to git.
-    """
+
+def _file_fingerprint(root: Path, relative: str) -> dict[str, str | int]:
+    """Content hash plus metadata for one path, without following symlinks."""
+    path = root / relative
+    try:
+        info = path.lstat()
+    except OSError:
+        return {"path": relative, "kind": "missing", "mode": "0", "sha256": "", "size": 0}
+    mode = oct(stat.S_IMODE(info.st_mode))
+    if stat.S_ISLNK(info.st_mode):
+        target = os.readlink(path)
+        return {
+            "path": relative,
+            "kind": "symlink",
+            "mode": mode,
+            "target": target,
+            "sha256": hashlib.sha256(target.encode("utf-8", "surrogateescape")).hexdigest(),
+            "size": len(target),
+        }
+    if stat.S_ISREG(info.st_mode):
+        digest = hashlib.sha256()
+        if info.st_size <= HASHABLE_FILE_LIMIT:
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            content_hash = digest.hexdigest()
+        else:
+            content_hash = f"size-only:{info.st_size}"
+        return {
+            "path": relative,
+            "kind": "file",
+            "mode": mode,
+            "sha256": content_hash,
+            "size": info.st_size,
+        }
+    return {"path": relative, "kind": "other", "mode": mode, "sha256": "", "size": info.st_size}
+
+
+def _canonical_digest(value: object) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else -1
+
+
+def _source_snapshot_once(root: Path) -> dict[str, object]:
     tree = git_tree_hash(root)
     diff = _run_git(root, "diff", "--binary", "HEAD", binary=True)
     if not isinstance(diff, bytes):
         diff = diff.encode("utf-8")
-    status = "\n".join(git_status(root)).encode("utf-8")
-    if not diff and not status:
-        return tree
+    entries = git_status_entries(root)
+    tracked = [path for code, path in entries if code != "??"]
+    untracked = [path for code, path in entries if code == "??"]
+    raw_ignored = _run_git(
+        root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", binary=True
+    )
+    if not isinstance(raw_ignored, bytes):
+        raw_ignored = raw_ignored.encode("utf-8")
+    ignored = sorted(
+        item.decode("utf-8", "surrogateescape") for item in raw_ignored.split(b"\0") if item
+    )
+    ignored_disclosure = [
+        {"path": relative, "size": _file_fingerprint(root, relative)["size"]}
+        for relative in ignored
+    ]
+    untracked_evidence = [_file_fingerprint(root, relative) for relative in untracked]
+    tracked_evidence = [_file_fingerprint(root, relative) for relative in tracked]
+    try:
+        submodules = str(_run_git(root, "submodule", "status", "--recursive"))
+    except IdentityError:
+        submodules = "UNAVAILABLE"
+    submodule_hash = _canonical_digest(submodules)
+    mode_hash = _canonical_digest(
+        [
+            {"path": item["path"], "mode": item["mode"], "kind": item["kind"]}
+            for item in tracked_evidence + untracked_evidence
+        ]
+    )
+    delta_hash = _canonical_digest(submodules)
+
     digest = hashlib.sha256()
     digest.update(tree.encode("ascii"))
     digest.update(b"\0")
     digest.update(hashlib.sha256(diff).digest())
     digest.update(b"\0")
-    digest.update(hashlib.sha256(status).digest())
-    return digest.hexdigest()
+    digest.update(_canonical_digest(untracked_evidence).encode("ascii"))
+    digest.update(b"\0")
+    digest.update(mode_hash.encode("ascii"))
+    tree_hash = tree if not diff and not untracked else digest.hexdigest()
+    # Race fingerprint also includes mtimes so an edit-and-revert between the
+    # two snapshots cannot hide a concurrent modification.
+    race_fingerprint = _canonical_digest(
+        {
+            "tree": tree_hash,
+            "tracked": tracked_evidence,
+            "untracked": untracked_evidence,
+            "submodules": submodules,
+            "config": [
+                _file_fingerprint(root, path.relative_to(root).as_posix())
+                for path in _build_config_files(root)
+            ],
+        }
+    )
+    return {
+        "source_tree_hash": tree_hash,
+        "race_fingerprint": race_fingerprint,
+        "tree_hash": tree,
+        "tracked_delta_hash": hashlib.sha256(diff).hexdigest(),
+        "untracked_file_count": len(untracked),
+        "untracked_content_hash": _canonical_digest(untracked_evidence),
+        "ignored_file_count": len(ignored),
+        "ignored_disclosure_hash": _canonical_digest(ignored_disclosure),
+        "submodule_hash": submodule_hash,
+        "file_mode_hash": mode_hash,
+        "delta_hash": delta_hash,
+    }
+
+
+def source_tree_snapshot(root: Path, *, race_check: bool = True) -> dict[str, object]:
+    """Snapshot the full source tree, detecting concurrent modification."""
+    first = _source_snapshot_once(root)
+    if race_check:
+        time.sleep(RACE_SETTLE_SECONDS)
+        second = _source_snapshot_once(root)
+        if first["race_fingerprint"] != second["race_fingerprint"]:
+            raise IdentityRaceError(
+                "source tree changed while identity was being frozen; retry from a stable tree"
+            )
+    return first
+
+
+def source_tree_hash(root: Path, *, race_check: bool = True) -> str:
+    """Hash committed tree, tracked diffs, untracked file contents and file modes."""
+    return str(source_tree_snapshot(root, race_check=race_check)["source_tree_hash"])
 
 
 def _build_config_files(root: Path) -> list[Path]:
@@ -256,10 +407,12 @@ def freeze_identity(
         raise DirtyWorkspaceError(dirty_files)
 
     try:
-        tree_hash = source_tree_hash(root)
+        snapshot = source_tree_snapshot(root)
+        tree_hash = str(snapshot["source_tree_hash"])
     except IdentityError:
         if build_type != "experimental":
             raise
+        snapshot = {}
         tree_hash = "UNAVAILABLE"
 
     env = ci_environment_from_env()
@@ -277,6 +430,13 @@ def freeze_identity(
         "source_commit": commit,
         "source_dirty": source_dirty,
         "source_tree_hash": tree_hash,
+        "tracked_delta_hash": str(snapshot.get("tracked_delta_hash", "UNAVAILABLE")),
+        "untracked_file_count": _count(snapshot.get("untracked_file_count")),
+        "untracked_content_hash": str(snapshot.get("untracked_content_hash", "UNAVAILABLE")),
+        "ignored_file_count": _count(snapshot.get("ignored_file_count")),
+        "ignored_disclosure_hash": str(snapshot.get("ignored_disclosure_hash", "UNAVAILABLE")),
+        "submodule_hash": str(snapshot.get("submodule_hash", "UNAVAILABLE")),
+        "file_mode_hash": str(snapshot.get("file_mode_hash", "UNAVAILABLE")),
         "build_config_hash": build_config_hash(root),
         "source_date_epoch": source_date_epoch(root),
         **env,
@@ -308,9 +468,21 @@ def validate_identity(document: dict[str, Any]) -> list[str]:
         errors.append("source_commit is not a full SHA (or explicit UNAVAILABLE)")
     if document["source_dirty"] not in (True, False, "unknown"):
         errors.append("invalid source_dirty")
-    for key in ("source_tree_hash", "build_config_hash"):
+    for key in (
+        "source_tree_hash",
+        "tracked_delta_hash",
+        "untracked_content_hash",
+        "ignored_disclosure_hash",
+        "submodule_hash",
+        "file_mode_hash",
+        "build_config_hash",
+    ):
         value = document[key]
         if not isinstance(value, str) or not value:
+            errors.append(f"invalid {key}")
+    for key in ("untracked_file_count", "ignored_file_count"):
+        value = document[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             errors.append(f"invalid {key}")
     epoch = document["source_date_epoch"]
     if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
@@ -470,31 +642,70 @@ def verify_identity(
             )
 
     try:
-        tree = source_tree_hash(root)
+        snapshot = source_tree_snapshot(root)
+        tree = str(snapshot["source_tree_hash"])
         config = build_config_hash(root)
     except IdentityError as exc:
         records.append(
             _record("identity_source_hash_available", FAIL, "source hashing failed", error=str(exc))
         )
     else:
-        tree_ok = tree == document.get("source_tree_hash")
-        config_ok = config == document.get("build_config_hash")
-        records.append(
-            _record(
+        comparisons: tuple[tuple[str, str, object, object, str], ...] = (
+            (
                 "identity_source_tree_hash",
-                PASS if tree_ok else FAIL,
                 "source tree hash unchanged since freeze",
-                expected=str(document.get("source_tree_hash")),
-                actual=tree,
-            )
+                document.get("source_tree_hash"),
+                tree,
+                "full source tree including untracked files",
+            ),
+            (
+                "identity_untracked_files",
+                "untracked source files did not change since freeze",
+                document.get("untracked_content_hash"),
+                snapshot["untracked_content_hash"],
+                f"count={document.get('untracked_file_count')}",
+            ),
+            (
+                "identity_file_modes",
+                "file modes and symlink targets unchanged since freeze",
+                document.get("file_mode_hash"),
+                snapshot["file_mode_hash"],
+                "modes and symlinks",
+            ),
+            (
+                "identity_submodules",
+                "submodule revisions unchanged since freeze",
+                document.get("submodule_hash"),
+                snapshot["submodule_hash"],
+                "submodule status",
+            ),
+            (
+                "identity_build_config_hash",
+                "build configuration hash unchanged since freeze",
+                document.get("build_config_hash"),
+                config,
+                "build configuration files",
+            ),
         )
+        for name, detail, expected, actual, evidence in comparisons:
+            ok = expected == actual
+            records.append(
+                _record(
+                    name,
+                    PASS if ok else FAIL,
+                    detail,
+                    expected=str(expected),
+                    actual=str(actual),
+                    error="" if ok else f"{evidence} changed",
+                )
+            )
         records.append(
             _record(
-                "identity_build_config_hash",
-                PASS if config_ok else FAIL,
-                "build configuration hash unchanged since freeze",
-                expected=str(document.get("build_config_hash")),
-                actual=config,
+                "identity_ignored_disclosure",
+                NOT_APPLICABLE,
+                "ignored files are disclosed but excluded from the source identity",
+                expected=f"count={snapshot['ignored_file_count']} at freeze",
+                actual=f"count={document.get('ignored_file_count')} at freeze",
             )
         )
 

@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
+import re
 import sys
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -148,6 +150,23 @@ class StageStateError(ValueError):
     """Raised for an illegal lifecycle transition or malformed state file."""
 
 
+@contextlib.contextmanager
+def state_lock(path: Path) -> Iterator[None]:
+    """Serialise writers of one stage attempt across processes.
+
+    The lock file is never the state file: an interrupted writer cannot damage
+    the durable state document, and a second process waits rather than racing.
+    """
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def state_file(directory: Path, stage: str, attempt: int = 1) -> Path:
     """Return the state file for one stage attempt."""
     if attempt < 1:
@@ -212,6 +231,32 @@ def create_state(
     blocked_by: str = "",
 ) -> dict[str, Any]:
     """Create a PENDING state for a stage attempt; never overwrite an attempt."""
+    with state_lock(state_file(directory, stage, attempt)):
+        return _create_state_unlocked(
+            directory,
+            stage,
+            commit=commit,
+            build_id=build_id,
+            ci_environment=ci_environment,
+            stage_id=stage_id,
+            attempt=attempt,
+            retry_of=retry_of,
+            blocked_by=blocked_by,
+        )
+
+
+def _create_state_unlocked(
+    directory: Path,
+    stage: str,
+    *,
+    commit: str = "",
+    build_id: str = "",
+    ci_environment: dict[str, str] | None = None,
+    stage_id: str | None = None,
+    attempt: int = 1,
+    retry_of: str = "",
+    blocked_by: str = "",
+) -> dict[str, Any]:
     path = state_file(directory, stage, attempt)
     if path.exists():
         raise StageStateError(f"state already exists: {path}")
@@ -257,6 +302,30 @@ def transition_state(
     ci_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Apply one validated lifecycle transition and persist it atomically."""
+    with state_lock(Path(path)):
+        return _transition_state_unlocked(
+            path,
+            target,
+            method=method,
+            evidence=evidence,
+            error_summary=error_summary,
+            details=details,
+            commit=commit,
+            ci_environment=ci_environment,
+        )
+
+
+def _transition_state_unlocked(
+    path: Path,
+    target: str,
+    *,
+    method: str = "",
+    evidence: list[str] | None = None,
+    error_summary: str = "",
+    details: str = "",
+    commit: str | None = None,
+    ci_environment: dict[str, str] | None = None,
+) -> dict[str, Any]:
     document = load_state(path)
     target = target.strip().upper()
     if target not in STAGE_STATES:
@@ -449,6 +518,100 @@ def state_integrity(directory: Path) -> list[str]:
                     f"{stage}: attempt {current['stage_attempt']} has no retry_of evidence"
                 )
     return problems
+
+
+TEMP_FILE_RE = re.compile(r"^\..+\.\d+\.[0-9a-f]{32}\.tmp$")
+
+
+def recover_state_directory(directory: Path) -> dict[str, Any]:
+    """Recover from interrupted writers without inventing stage successes.
+
+    Orphaned temporary files are removed (they were never valid evidence).
+    Corrupt state files are quarantined, never silently repaired.  Any stage
+    left in PENDING/RUNNING remains an integrity problem.
+    """
+    root = Path(directory)
+    removed: list[str] = []
+    quarantined: list[str] = []
+    if root.is_dir():
+        for path in sorted(root.glob(".*.tmp")):
+            if TEMP_FILE_RE.fullmatch(path.name):
+                path.unlink()
+                removed.append(path.as_posix())
+        for path in state_files(root):
+            try:
+                load_state(path)
+            except StageStateError:
+                target = path.with_name(path.name + f".corrupt-{utc_now().replace(':', '')}")
+                path.rename(target)
+                quarantined.append(target.as_posix())
+    problems = state_integrity(root)
+    return {
+        "directory": root.as_posix(),
+        "removed_temporary_files": removed,
+        "quarantined_state_files": quarantined,
+        "integrity_problems": problems,
+        "overall": FAIL if problems or quarantined else PASS,
+    }
+
+
+def inject_failure(
+    directory: Path,
+    stage: str,
+    *,
+    kind: str,
+    reason: str,
+    commit: str = "",
+    build_id: str = "",
+    ci_environment: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Inject a NON-PASS failure for CI resilience tests; never injects PASS."""
+    if kind not in {"fail", "timeout", "block", "interrupted-write"}:
+        raise StageStateError(f"unknown injection kind: {kind!r}")
+    if not reason.strip():
+        raise StageStateError("failure injection requires a reason")
+    root = Path(directory)
+    current = latest_state(root, stage)
+    if current and str(current[1]["status"]) in TERMINAL_STATUSES:
+        raise StageStateError(f"cannot inject into terminal stage {stage}")
+    if kind == "interrupted-write":
+        document = stage_start(
+            root, stage, commit=commit, build_id=build_id, ci_environment=ci_environment
+        )
+        path = state_file(root, stage, int(document["stage_attempt"]))
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        temporary.write_text(
+            '{"schema": "lxos-ci-stage-state-1", "stage": "' + stage + '", "status": "RUNNING"',
+            encoding="utf-8",
+        )
+        outcome = "RUNNING_WITH_ORPHANED_TEMP_FILE"
+    else:
+        target = {"fail": FAIL, "timeout": TIMEOUT, "block": BLOCKED}[kind]
+        stage_start(root, stage, commit=commit, build_id=build_id, ci_environment=ci_environment)
+        document = stage_finish(
+            root,
+            stage,
+            target,
+            method="injected failure (resilience test only)",
+            error_summary=reason,
+            commit=commit or None,
+            ci_environment=ci_environment,
+        )
+        outcome = str(document["status"])
+    root.mkdir(parents=True, exist_ok=True)
+    audit = root / f"injection-{stage}-{utc_now().replace(':', '')}.json"
+    _atomic_write_json(
+        audit,
+        {
+            "stage": stage,
+            "kind": kind,
+            "reason": reason,
+            "outcome": outcome,
+            "injected_at_utc": utc_now(),
+            "note": "test-only event; never a PASS signal",
+        },
+    )
+    return {"stage": stage, "kind": kind, "outcome": outcome, "audit": audit.as_posix()}
 
 
 def write_stage(
@@ -769,6 +932,19 @@ def main(argv: list[str] | None = None) -> int:
     report_parser = subparsers.add_parser("state-report", help="audit all persisted stage states")
     report_parser.add_argument("--dir", type=Path, required=True)
 
+    recover_parser = subparsers.add_parser(
+        "recover", help="clean interrupted writes and quarantine corrupt state files"
+    )
+    recover_parser.add_argument("--dir", type=Path, required=True)
+    inject_parser = subparsers.add_parser(
+        "inject-failure", help="inject a non-PASS failure for CI resilience tests"
+    )
+    add_state_args(inject_parser)
+    inject_parser.add_argument(
+        "--kind", required=True, choices=("fail", "timeout", "block", "interrupted-write")
+    )
+    inject_parser.add_argument("--reason", required=True)
+
     summary_parser = subparsers.add_parser("summary", help="summarise all stage evidence")
     summary_parser.add_argument("--search-dir", type=Path, required=True)
     summary_parser.add_argument("--result", action="append", default=[])
@@ -817,6 +993,22 @@ def main(argv: list[str] | None = None) -> int:
                 ci_environment=parse_ci_environment(args.ci_env),
             )
             print(json.dumps(document, sort_keys=True))
+            return 0
+        if args.command == "recover":
+            report = recover_state_directory(args.dir)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0 if report["overall"] == PASS else 1
+        if args.command == "inject-failure":
+            report = inject_failure(
+                args.dir,
+                args.stage,
+                kind=args.kind,
+                reason=args.reason,
+                commit=args.commit,
+                build_id=args.build_id,
+                ci_environment=parse_ci_environment(args.ci_env),
+            )
+            print(json.dumps(report, indent=2, sort_keys=True))
             return 0
         if args.command == "state-report":
             problems = state_integrity(args.dir)

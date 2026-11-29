@@ -137,6 +137,22 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      - name: Freeze source identity and initialise execution evidence
+        run: |
+          set -euo pipefail
+          mkdir -p build/iso build/release "$CI_STATES_DIR"
+          python tools/build_identity.py freeze --root . \
+            --build-id "$LXOS_BUILD_ID" --build-type trusted \
+            --output build/iso/build-identity.json
+          read -r TREE CONFIG COMMIT BTYPE < <(python -c \
+            "import json; d=json.load(open('build/iso/build-identity.json')); \
+             print(d['source_tree_hash'], d['build_config_hash'], d['source_commit'], d['build_type'])")
+          python tools/build_execution_evidence.py init \
+            --build-id "$LXOS_BUILD_ID" --commit "$COMMIT" \
+            --source-tree-hash "$TREE" --build-config-hash "$CONFIG" \
+            --build-type "$BTYPE" --output build/iso/execution-evidence.json
+          echo "identity frozen: commit=${COMMIT:0:12} build_id=$LXOS_BUILD_ID"
+
       - name: Resolve artifact metadata
         id: meta
         run: |
@@ -203,6 +219,14 @@ jobs:
             --details "Disk, memory, tool versions and env check are in the evidence log; rc=${rc}"
           exit "$rc"
 
+      - name: Capture typed build environment schema
+        run: |
+          set -euo pipefail
+          python tools/build_environment.py capture --root . \
+            --output build/release/build-environment.json
+          python tools/build_environment.py verify \
+            --environment build/release/build-environment.json
+
       - name: Real live-build configuration check
         id: live-config
         run: |
@@ -241,7 +265,7 @@ jobs:
           set +e
           python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
             --stage live_build_execution --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
-          args="--with-sudo --build-id $LXOS_BUILD_ID"
+          args="--with-sudo --build-id $LXOS_BUILD_ID --identity build/iso/build-identity.json"
           if [ "${{ inputs.no-cache }}" = "true" ]; then args="$args --no-cache"; fi
           if [ "${{ inputs.force }}" = "true" ]; then args="$args --force"; fi
           make iso-build ISO_BUILD_ARGS="$args" 2>&1 | tee build/test/reports/iso-build.log
@@ -267,6 +291,19 @@ jobs:
             build/iso/build-identity.json \
             --error-summary "live_build_execution rc=${rc} status=${status}" \
             --details "ISO build execution rc=${rc}; artifact presence checked in later stage"
+          if [ "$rc" -eq 0 ]; then
+            ISO_NAME=$(python -c "from pathlib import Path; from lxos_meta import iso_filename; print(iso_filename(Path('.')))")
+            python tools/build_execution_evidence.py finalize \
+              --evidence build/iso/execution-evidence.json \
+              --log build/test/reports/iso-build.log \
+              --iso "build/iso/$ISO_NAME" --manifest build/iso/package-manifest.json \
+              --output build/iso/execution-evidence.json
+            python tools/build_execution_evidence.py verify \
+              --evidence build/iso/execution-evidence.json \
+              --log build/test/reports/iso-build.log \
+              --iso "build/iso/$ISO_NAME" --manifest build/iso/package-manifest.json \
+              --expected-commit "${{ github.sha }}"
+          fi
           exit "$rc"
 
       - name: Validate ISO structure
@@ -609,6 +646,7 @@ jobs:
             build/iso/package-manifest.txt
             build/iso/validation-report.json
             build/iso/build-identity.json
+            build/iso/execution-evidence.json
             build/iso/ci-metadata.json
             build/iso/artifact-binding.json
             build/iso/apt-provenance-verification.json
@@ -619,6 +657,8 @@ jobs:
             build/test/reports/states/*.json
             build/test/reports/ci-stage-state-report.json
             build/test/reports/ci-acceptance-summary.json
+            build/release/build-environment.json
+            build/release/reproducibility.json
             build/test/reports/qemu-*.log
           if-no-files-found: error
           retention-days: 30
@@ -632,3 +672,49 @@ jobs:
             build/iso/build.log
             build/test/reports/
           if-no-files-found: ignore
+
+  release-gate:
+    name: Unified release gate (evidence only)
+    needs: build-iso
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Download validated build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(cat VERSION)
+          SHORT="${GITHUB_SHA:0:8}"
+          DATE=$(date -u +%Y%m%d)
+          NAME="lxos-${VERSION}-amd64-${SHORT}-${DATE}-r${{ github.run_id }}-a${{ github.run_attempt }}"
+          echo "Downloading artifact $NAME"
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" \
+            --name "$NAME" --dir downloaded
+      - name: Evaluate unified release gate
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p build/release build/iso build/test/reports
+          if [ -d downloaded ]; then cp -a downloaded/. .; fi
+          python tools/release_gate.py --root . --output build/release/release-gate.json || true
+          cat build/release/release-gate.json
+          if ! grep -q '"overall": "RELEASE_READY"' build/release/release-gate.json; then
+            echo "::warning::Release gate is not RELEASE_READY; see the uploaded report."
+          fi
+      - name: Upload release gate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lxos-release-gate-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: build/release/release-gate.json
+          if-no-files-found: error
+          retention-days: 30
