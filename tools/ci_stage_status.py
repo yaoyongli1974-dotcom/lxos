@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,60 @@ from boot_status import (
 )
 
 CONDITIONAL = "CONDITIONAL PASS"
+
+# Stage lifecycle. A stage is created as RUNNING, then closed exactly once with
+# a terminal status. Illegal transitions and unfinished stages are evidence of
+# an incomplete CI run, never of success.
+RUNNING = "RUNNING"
+TERMINAL_STATUSES = frozenset({PASS, FAIL, BLOCKED, TIMEOUT, SKIP, NOT_VERIFIED})
+LEGAL_TRANSITIONS: dict[str, frozenset[str]] = {
+    RUNNING: TERMINAL_STATUSES,
+    PASS: frozenset(),
+    FAIL: frozenset(),
+    BLOCKED: frozenset(),
+    TIMEOUT: frozenset(),
+    SKIP: frozenset(),
+    NOT_VERIFIED: frozenset(),
+}
+CI_IDENTITY_KEYS = (
+    "GITHUB_REPOSITORY",
+    "GITHUB_WORKFLOW",
+    "GITHUB_RUN_ID",
+    "GITHUB_RUN_NUMBER",
+    "GITHUB_RUN_ATTEMPT",
+    "GITHUB_SHA",
+    "GITHUB_REF",
+    "GITHUB_EVENT_NAME",
+    "GITHUB_ACTOR",
+    "GITHUB_JOB",
+    "RUNNER_OS",
+    "RUNNER_ARCH",
+)
+
+
+def parse_ci_environment(values: list[str]) -> dict[str, str]:
+    """Parse KEY=VALUE CI identity values; local runs stay explicitly local.
+
+    When no values are supplied, real GitHub Actions environment variables are
+    read directly, so every stage call in a workflow records CI identity
+    without needing a custom flag on each invocation.
+    """
+    env: dict[str, str] = {}
+    for item in values:
+        key, separator, value = item.partition("=")
+        if separator and key.strip():
+            env[key.strip()] = value.strip()
+    if not env:
+        import os
+
+        env = {key: os.environ.get(key, "") for key in CI_IDENTITY_KEYS}
+    return {key: env.get(key, "") for key in CI_IDENTITY_KEYS}
+
+
+def is_cloud_run(env: dict[str, str]) -> bool:
+    """A run is a cloud run only when a real GitHub run id is present."""
+    return bool(env.get("GITHUB_RUN_ID"))
+
 
 DEFAULT_REQUIRED = (
     "YAML_VALID",
@@ -50,6 +105,18 @@ def utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _atomic_write_json(output: Path, document: dict[str, Any]) -> None:
+    """Write JSON atomically so a crash never leaves a half-written stage file."""
+    import os
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(output.name + ".tmp")
+    temporary.write_text(
+        json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    os.replace(temporary, output)
+
+
 def write_stage(
     stage: str,
     status: str,
@@ -58,24 +125,75 @@ def write_stage(
     evidence: list[str] | None = None,
     details: str | None = None,
     commit: str | None = None,
+    *,
+    lifecycle: dict[str, Any] | None = None,
+    ci_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Write one explicit stage evidence document."""
+    """Write one explicit stage evidence document.
+
+    Statuses are normalised against the shared status model. ``CONDITIONAL PASS``
+    is a summary verdict only and is rejected as a per-stage status.
+    """
     if not stage.strip():
         raise ValueError("stage name must not be empty")
     if not method.strip():
         raise ValueError("evidence method must not be empty")
+    if status.strip().upper() == CONDITIONAL.upper():
+        raise ValueError("CONDITIONAL PASS is a summary verdict, not a stage status")
+    normalised = normalise_status(status)
+    lifecycle = lifecycle or {}
+    started = str(lifecycle.get("started_at", ""))
+    finished = str(lifecycle.get("finished_at", utc_now()))
+    duration = lifecycle.get("duration_seconds")
+    if duration is None and started:
+        try:
+            start_dt = datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+            finish_dt = datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+            duration = max(0, int((finish_dt - start_dt).total_seconds()))
+        except ValueError:
+            duration = None
+    ci = ci_environment or {}
     document: dict[str, Any] = {
+        "schema": "lxos-ci-stage-2",
+        "stage_id": str(lifecycle.get("stage_id", stage)),
         "stage": stage,
-        "status": normalise_status(status),
+        "stage_name": str(lifecycle.get("stage_name", stage)),
+        "status": normalised,
+        "lifecycle_state": str(lifecycle.get("lifecycle_state", "final")),
+        "started_at": started,
+        "finished_at": finished,
+        "duration_seconds": duration,
         "evidence_method": method,
         "evidence": evidence or [],
+        "evidence_files": [str(item) for item in (lifecycle.get("evidence_files", evidence or []))],
         "details": details or "",
+        "error_summary": str(lifecycle.get("error_summary", "")),
         "git_commit": commit or "",
-        "timestamp_utc": utc_now(),
+        "timestamp_utc": finished,
+        "ci_environment": ci,
+        "build_type": "cloud" if is_cloud_run(ci) else "local",
     }
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(output, document)
     return document
+
+
+def check_lifecycle(documents: Iterable[dict[str, Any]]) -> list[str]:
+    """Return human-readable lifecycle problems found in stage documents."""
+    problems: list[str] = []
+    for document in documents:
+        stage = str(document.get("stage", "<unknown>"))
+        status = str(document.get("status", ""))
+        state = str(document.get("lifecycle_state", "final"))
+        if state == "running" or status == RUNNING:
+            problems.append(f"{stage}: stage never reached a terminal status")
+        if status and status not in TERMINAL_STATUSES and status != RUNNING:
+            problems.append(f"{stage}: unknown terminal status {status}")
+        if status == SKIP and not str(document.get("error_summary", "")).strip():
+            problems.append(f"{stage}: SKIP without a reason in error_summary")
+        evidence = document.get("evidence", [])
+        if status == BLOCKED and not (isinstance(evidence, list) and evidence):
+            problems.append(f"{stage}: BLOCKED without evidence")
+    return problems
 
 
 def load_stages(search_dir: Path) -> dict[str, dict[str, Any]]:
@@ -111,10 +229,19 @@ def load_stages(search_dir: Path) -> dict[str, dict[str, Any]]:
             continue
         document["evidence_file"] = str(path)
         stages[stage] = document
+    for document in stages.values():
+        for path in document.get("evidence_files", []):
+            if not Path(str(path)).exists():
+                invalid.append(f"missing evidence file: {path}")
+    problems = check_lifecycle([document for document in stages.values()])
+    invalid.extend(problems)
     stages["stage_evidence_integrity"] = {
         "stage": "stage_evidence_integrity",
         "status": FAIL if invalid else PASS,
-        "evidence_method": "every stage-*.json must be valid JSON with a known status",
+        "evidence_method": (
+            "every stage-*.json must be valid JSON, have a terminal status, "
+            "and reference existing evidence files"
+        ),
         "evidence": invalid,
         "evidence_file": "",
     }
@@ -166,6 +293,7 @@ def summarise(
     output: Path,
     markdown: Path | None = None,
     expected_commit: str | None = None,
+    ci_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Write a structured, auditable CI acceptance summary."""
     statuses = {name: stage_status(name, stages, results, expected_commit) for name in required}
@@ -174,6 +302,8 @@ def summarise(
         "timestamp_utc": utc_now(),
         "required_stages": required,
         "expected_commit": expected_commit or "",
+        "build_type": "cloud" if is_cloud_run(ci_environment or {}) else "local",
+        "ci_environment": ci_environment or {},
         "stages": statuses,
         "stage_evidence": {
             name: stages[name].get("evidence_file", "") for name in required if name in stages
@@ -188,7 +318,7 @@ def summarise(
     output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if markdown is not None:
         lines = [
-            "# LXOS-004 CI acceptance summary",
+            f"# LXOS-005 CI acceptance summary ({document['build_type']})",
             "",
             f"Final status: **{document['final_status']}**",
             "",
@@ -231,6 +361,15 @@ def main(argv: list[str] | None = None) -> int:
     stage_parser.add_argument("--evidence", action="append", default=[])
     stage_parser.add_argument("--details")
     stage_parser.add_argument("--commit")
+    stage_parser.add_argument("--stage-id")
+    stage_parser.add_argument("--stage-name")
+    stage_parser.add_argument("--started-at")
+    stage_parser.add_argument("--finished-at")
+    stage_parser.add_argument("--duration-seconds", type=int)
+    stage_parser.add_argument("--lifecycle-state", default="final")
+    stage_parser.add_argument("--evidence-file", action="append", default=[])
+    stage_parser.add_argument("--error-summary")
+    stage_parser.add_argument("--ci-env", action="append", default=[])
 
     summary_parser = subparsers.add_parser("summary", help="summarise all stage evidence")
     summary_parser.add_argument("--search-dir", type=Path, required=True)
@@ -241,10 +380,21 @@ def main(argv: list[str] | None = None) -> int:
     summary_parser.add_argument(
         "--commit", help="expected git commit for every stage that records one"
     )
+    summary_parser.add_argument("--ci-env", action="append", default=[])
 
     args = parser.parse_args(argv)
     try:
         if args.command == "stage":
+            lifecycle: dict[str, Any] = {
+                "stage_id": args.stage_id or args.stage,
+                "stage_name": args.stage_name or args.stage,
+                "started_at": args.started_at or "",
+                "finished_at": args.finished_at or utc_now(),
+                "duration_seconds": args.duration_seconds,
+                "lifecycle_state": args.lifecycle_state,
+                "evidence_files": args.evidence_file,
+                "error_summary": args.error_summary or "",
+            }
             write_stage(
                 args.stage,
                 args.status,
@@ -253,6 +403,8 @@ def main(argv: list[str] | None = None) -> int:
                 evidence=args.evidence,
                 details=args.details,
                 commit=args.commit,
+                lifecycle=lifecycle,
+                ci_environment=parse_ci_environment(args.ci_env),
             )
             print(f"Wrote {args.output}")
             return 0
@@ -267,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.output,
                 markdown=args.markdown,
                 expected_commit=args.commit,
+                ci_environment=parse_ci_environment(args.ci_env),
             )
             print(f"Wrote {args.output}")
             return 0 if document["final_status"] == PASS else 1

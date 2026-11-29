@@ -18,6 +18,9 @@
   CI 阶段证据落盘与 10 份 LXOS-003 验收/证据报告；
 - LXOS-004 真实性整改：S0-S4 供应链证据阶梯、El Torito 引导目录校验、QEMU 运行时探针、
   `artifact_binding.py` 产物关联、畸形 stage JSON/commit 交叉验证，以及 7 份 LXOS-004 证据报告。
+- LXOS-005 专项：CI 身份与阶段生命周期（schema `lxos-ci-stage-2`）、强身份 `build-info`、
+  `reproducibility_check.py`、`chinese_e2e_probe.py`、网络 HTTP/HTTPS/断链恢复探针、
+  APT DEB 哈希证据接线，以及 `docs/development/rc/LXOS-005/` 证据报告。
 
 ### Changed
 
@@ -29,7 +32,9 @@
 - Makefile 新增 `iso-static-check`，`iso-config-check` 改为需要 `lb` 的真实配置检查；CI 以阶段证据文件判定状态；
 - `iso_check.py` 把 EFI 引导镜像与 El Torito 引导项分离为独立决定性检查，不再复用同一文件路径；
 - `ci_stage_status.py` 将必需 stage 扩展为 12 项，畸形 JSON 与 commit 不一致记为 FAIL，摘要非 PASS 退出非 0；
-- README/CHANGELOG 与 LXOS-002/003 报告中的过期提交状态、测试数量、GRUB 版本与无效 `lb version` 已更正。
+- README/CHANGELOG 与 LXOS-002/003 报告中的过期提交状态、测试数量、GRUB 版本与无效 `lb version` 已更正；
+- `build_info.py` 默认生成强身份文档（commit/dirty/ISO SHA256/manifest SHA256 + CI 身份），并尊重 `SOURCE_DATE_EPOCH`；
+- `ci_stage_status.py` 记录 CI 身份、生命周期起止时间、原子写入，禁止 CONDITIONAL PASS 作为 stage 状态。
 
 ### Verified
 
@@ -45,9 +50,10 @@
 
 ### Blocked / NOT VERIFIED
 
-- GitHub Actions 尚未实际运行；交互式 XFCE 桌面、中文输入法与网络运行时尚未取证；
+- GitHub Actions 尚未实际运行；端到端中文拼音输入（键入→候选→选字→保存重开）仍未取证；
+- 两次独立 ISO 构建对比未执行，可复现性为 NOT VERIFIED；浏览器网页访问未取证；
 - 真实包来源证据不足，981 个包保持 `unknown`，没有声明任何 `verified`；
-- LXOS-003 整改已提交并推送至 `origin/main`（`6944cd9...`），未打 Tag 或发布 Release。详见
+- LXOS-003/004 整改已提交并推送至 `origin/main`（最新 `5804478...`），LXOS-005 保留本地未提交，未打 Tag 或发布 Release。详见
   [LXOS-002 验收报告](docs/development/rc/LXOS-002-ACCEPTANCE-REPORT.md) 与
   [LXOS-003 整改验收总报告](docs/development/rc/LXOS-003/00-LXOS-003-MASTER-ACCEPTANCE.md)。
 

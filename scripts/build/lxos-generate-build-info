@@ -9,10 +9,13 @@ usage() {
     cat <<'EOF'
 Usage: lxos-generate-build-info --iso PATH [--output-dir DIR]
                                 [--build-id ID] [--live-build-version VERSION]
-                                [--timestamp UTC]
+                                [--timestamp UTC] [--commit SHA] [--manifest PATH]
+                                [--ci-env KEY=VALUE]
 
-Generates build-info.json. Defaults for build ID and live-build version are
-derived at run time; no build identity is hardcoded.
+Generates a strong build-info.json by default: commit, dirty state, ISO SHA256,
+manifest SHA256/count, CI run identity and build environment are recorded from
+real inputs. Defaults for build ID and live-build version are derived at run
+time; no build identity is hardcoded.
 EOF
 }
 
@@ -21,6 +24,9 @@ OUTPUT_DIR="${ROOT:-$(lxos_repo_root)}/build/iso"
 BUILD_ID=""
 LB_VERSION=""
 TIMESTAMP=""
+COMMIT=""
+MANIFEST=""
+declare -a CI_ENV=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -29,6 +35,9 @@ while [[ $# -gt 0 ]]; do
         --build-id) BUILD_ID="$2"; shift 2 ;;
         --live-build-version) LB_VERSION="$2"; shift 2 ;;
         --timestamp) TIMESTAMP="$2"; shift 2 ;;
+        --commit) COMMIT="$2"; shift 2 ;;
+        --manifest) MANIFEST="$2"; shift 2 ;;
+        --ci-env) CI_ENV+=("$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) lxos_die "unknown option: $1" ;;
     esac
@@ -39,7 +48,7 @@ ROOT="$(lxos_repo_root)"
 OUTPUT_DIR="${OUTPUT_DIR#${ROOT}/}"
 [[ "$OUTPUT_DIR" == /* ]] || OUTPUT_DIR="${ROOT}/${OUTPUT_DIR}"
 
-COMMIT="$(lxos_git_commit "$ROOT")"
+COMMIT="${COMMIT:-$(lxos_git_commit "$ROOT")}"
 [[ -n "$BUILD_ID" ]] || BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-${COMMIT:0:8}"
 if [[ -z "$LB_VERSION" ]]; then
     command -v lb >/dev/null 2>&1 || lxos_die "live-build not installed; cannot record real version"
@@ -50,6 +59,8 @@ fi
 declare -a ARGS=(
     --root "$ROOT"
     --iso "$ISO"
+    --strong
+    --commit "$COMMIT"
     --build-id "$BUILD_ID"
     --live-build-version "$LB_VERSION"
     --output "${OUTPUT_DIR}/build-info.json"
@@ -57,5 +68,11 @@ declare -a ARGS=(
 if [[ -n "$TIMESTAMP" ]]; then
     ARGS+=(--timestamp "$TIMESTAMP")
 fi
+if [[ -n "$MANIFEST" ]]; then
+    ARGS+=(--manifest "$MANIFEST")
+fi
+for item in "${CI_ENV[@]}"; do
+    ARGS+=(--ci-env "$item")
+done
 
 python3 "${ROOT}/tools/build_info.py" "${ARGS[@]}"

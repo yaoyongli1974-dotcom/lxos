@@ -130,6 +130,7 @@ jobs:
         run: python -m pip install -e ".[dev]"
 
       - name: Install build dependencies and verify environment
+        id: build-env
         run: |
           mkdir -p build/test/reports
           set +e
@@ -369,13 +370,44 @@ jobs:
             --search-dir build/test/reports \
             --output build/test/reports/ci-acceptance-summary.json \
             --markdown "$GITHUB_STEP_SUMMARY" \
-            --commit "${{ github.sha }}"
+            --commit "${{ github.sha }}" \
+            --ci-env "CI_PROVIDER=github-actions" \
+            --ci-env "GITHUB_REPOSITORY=${{ github.repository }}" \
+            --ci-env "GITHUB_WORKFLOW=${{ github.workflow }}" \
+            --ci-env "GITHUB_RUN_ID=${{ github.run_id }}" \
+            --ci-env "GITHUB_RUN_NUMBER=${{ github.run_number }}" \
+            --ci-env "GITHUB_RUN_ATTEMPT=${{ github.run_attempt }}" \
+            --ci-env "GITHUB_SHA=${{ github.sha }}" \
+            --ci-env "GITHUB_REF=${{ github.ref }}" \
+            --ci-env "GITHUB_EVENT_NAME=${{ github.event_name }}" \
+            --ci-env "GITHUB_ACTOR=${{ github.actor }}" \
+            --ci-env "GITHUB_JOB=${{ github.job }}" \
+            --ci-env "RUNNER_OS=${{ runner.os }}" \
+            --ci-env "RUNNER_ARCH=${{ runner.arch }}" \
+            --result "build_environment=${{ steps.build-env.outcome || 'skipped' }}" \
+            --result "live_build_config_check=${{ steps.live-config.outcome || 'skipped' }}" \
+            --result "live_build_execution=${{ steps.iso-build.outcome || 'skipped' }}" \
+            --result "iso_artifact_validation=${{ steps.iso-validation.outcome || 'skipped' }}" \
+            --result "qemu_uefi_boot_test=${{ steps.qemu-test.outcome || 'skipped' }}" \
+            --result "live_system_boot_test=${{ steps.qemu-test.outcome || 'skipped' }}" \
+            --result "desktop_runtime=${{ steps.runtime-evidence.outcome || 'skipped' }}" \
+            --result "chinese_runtime=${{ steps.runtime-evidence.outcome || 'skipped' }}" \
+            --result "network_runtime=${{ steps.runtime-evidence.outcome || 'skipped' }}" \
+            --result "artifact_integrity=${{ steps.artifact-integrity.outcome || 'skipped' }}"
+
+      - name: Bind artifacts to source and CI identity
+        id: artifact-binding
+        if: ${{ always() && steps.iso-validation.outcome == 'success' }}
+        run: |
+          python tools/artifact_binding.py \
+            --expected-commit "${{ github.sha }}" \
+            --output build/iso/artifact-binding.json
 
       - name: Upload validated build artifacts
-        if: ${{ steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' }}
+        if: ${{ steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' && steps.artifact-binding.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: lxos-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-${{ github.run_id }}
+          name: lxos-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-r${{ github.run_id }}-a${{ github.run_attempt }}
           path: |
             build/iso/*.iso
             build/iso/*.sha256
@@ -383,6 +415,10 @@ jobs:
             build/iso/package-manifest.json
             build/iso/package-manifest.txt
             build/iso/validation-report.json
+            build/iso/artifact-binding.json
+            build/iso/canonical-qemu/reports/*.json
+            build/iso/runtime-evidence/runtime-evidence.json
+            build/iso/runtime-evidence/*.ppm
             build/test/reports/stage-*.json
             build/test/reports/ci-acceptance-summary.json
             build/test/reports/qemu-*.log

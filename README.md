@@ -133,11 +133,12 @@ AI 必须遵循 [AI 开发规范](docs/development/AI_DEVELOPMENT_WORKFLOW.md) �
 
 - 真实 ISO 已产出并通过 xorriso 结构验证、El Torito 引导目录校验及 QEMU/UEFI 五阶段启动验证；
 - LXOS-004 已取得真实 XFCE 桌面截图与会话证据、中文显示/字体/输入法环境证据、DHCP/路由/DNS 网络证据；
-- 交互式中文逐字输入与浏览器网页访问仍 NOT_VERIFIED；GitHub Actions 云端运行仍 NOT_VERIFIED；
+- 交互式中文逐字输入（拼音→候选→选字→文本→保存重开）仍 NOT_VERIFIED；浏览器网页访问仍 NOT_VERIFIED；GitHub Actions 云端运行仍 NOT_VERIFIED；
+- 两次独立构建对比仍 NOT_VERIFIED，ISO 可复现性未给出真实结论；
 - 软件包来源证据不足，981 个包保持 S0 `unknown`，未声明 S3/S4 `verified`；
-- LXOS-003 已提交并推送至 `origin/main`（`6944cd9...`）；LXOS-004 整改尚未提交/推送，未打 Tag、未发布 Release；
+- LXOS-003/004 已提交并推送至 `origin/main`（最新 `5804478...`）；LXOS-005 整改保留本地未提交，未打 Tag、未发布 Release；
 - 自研 GUI 应用、系统服务与能力 API、AI 助手、DEB 系统包、安装器、系统更新、硬件兼容性验证均未实现。
 
 ## 19. 其他文档
 
-[系统架构](docs/architecture/SYSTEM_ARCHITECTURE.md) · [ADR 索引](docs/architecture/ARCHITECTURE_DECISIONS.md) · [初始仓库审查](docs/development/INITIAL_REPOSITORY_AUDIT.md) · [设计系统](docs/design/DESIGN_SYSTEM.md) · [构建总览](docs/build/BUILD_OVERVIEW.md) · [发布策略](docs/product/RELEASE_POLICY.md) · [发布清单](docs/release/RELEASE_CHECKLIST.md) · [硬件兼容性](docs/hardware/HARDWARE_COMPATIBILITY.md) · [变更日志](CHANGELOG.md) · [行为准则](CODE_OF_CONDUCT.md) · [LXOS-004 总报告](docs/development/rc/LXOS-004/00-LXOS-004-MASTER-ACCEPTANCE.md)
+[系统架构](docs/architecture/SYSTEM_ARCHITECTURE.md) · [ADR 索引](docs/architecture/ARCHITECTURE_DECISIONS.md) · [初始仓库审查](docs/development/INITIAL_REPOSITORY_AUDIT.md) · [设计系统](docs/design/DESIGN_SYSTEM.md) · [构建总览](docs/build/BUILD_OVERVIEW.md) · [发布策略](docs/product/RELEASE_POLICY.md) · [发布清单](docs/release/RELEASE_CHECKLIST.md) · [硬件兼容性](docs/hardware/HARDWARE_COMPATIBILITY.md) · [变更日志](CHANGELOG.md) · [行为准则](CODE_OF_CONDUCT.md) · [LXOS-004 总报告](docs/development/rc/LXOS-004/00-LXOS-004-MASTER-ACCEPTANCE.md) · [LXOS-005 总报告](docs/development/rc/LXOS-005/09-MASTER-ACCEPTANCE.md)

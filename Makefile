@@ -7,7 +7,7 @@ DIST := dist
 .PHONY: help install-dev lint format format-check typecheck test project-check \
         doc-check build package-check check pre-commit clean \
         build-env-check iso-static-check iso-config-check iso-build iso-clean \
-        iso-validate iso-manifest iso-test iso-runtime-test artifact-bind
+        iso-validate iso-manifest iso-test iso-runtime-test artifact-bind repro-check
 
 .DEFAULT_GOAL := help
 
@@ -39,6 +39,7 @@ help:
 	@echo "  make iso-test         QEMU/UEFI boot test (BLOCKED when QEMU/OVMF are absent)"
 	@echo "  make iso-runtime-test Live desktop/Chinese/network probe (RUNTIME_ARGS=...)"
 	@echo "  make artifact-bind    Verify ISO/report/commit association"
+	@echo "  make repro-check      Compare two independent ISO builds (REPRO_ARGS=...)"
 
 install-dev:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -105,6 +106,9 @@ iso-runtime-test:
 
 artifact-bind:
 	$(PYTHON) $(TOOLS)/artifact_binding.py
+
+repro-check:
+	$(PYTHON) $(TOOLS)/reproducibility_check.py $(REPRO_ARGS)
 
 pre-commit:
 	$(PYTHON) -m pre_commit run --all-files

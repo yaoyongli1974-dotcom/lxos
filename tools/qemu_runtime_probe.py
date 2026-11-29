@@ -68,6 +68,35 @@ def connect_socket(path: Path, timeout: float) -> socket.socket:
     raise RuntimeError(f"could not connect to {path}: {last_error}")
 
 
+def monitor_command(path: Path, command: str, timeout: int = 10) -> str:
+    """Send one QEMU HMP command and return its response."""
+    client = connect_socket(path, timeout)
+    try:
+        client.sendall((command + "\n").encode("utf-8"))
+        # The initial monitor prompt is already in the stream; waiting for a
+        # `(qemu)` substring returns before the command output arrives.
+        time.sleep(2)
+        client.setblocking(False)
+        chunks: list[bytes] = []
+        deadline = time.monotonic() + 15
+        last_data = time.monotonic()
+        while time.monotonic() < deadline:
+            try:
+                data = client.recv(65536)
+            except BlockingIOError:
+                if chunks and time.monotonic() - last_data > 2.0:
+                    break
+                time.sleep(0.1)
+                continue
+            if not data:
+                break
+            chunks.append(data)
+            last_data = time.monotonic()
+        return _ANSI_RE.sub("", b"".join(chunks).decode("utf-8", errors="replace"))
+    finally:
+        client.close()
+
+
 class SerialSession:
     """Read guest serial output continuously while allowing command writes."""
 
@@ -106,6 +135,14 @@ class SerialSession:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if needle in self.text():
+                return True
+            time.sleep(0.2)
+        return False
+
+    def wait_for_count(self, needle: str, count: int, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.text().count(needle) >= count:
                 return True
             time.sleep(0.2)
         return False
@@ -192,7 +229,10 @@ def session_output(text: str) -> str:
     clean = _ANSI_RE.sub("", text)
     if BEGIN not in clean or END not in clean:
         return ""
-    return clean.split(BEGIN, 1)[1].split(END, 1)[0]
+    # The shell echoes the typed END command immediately, before earlier long
+    # running commands finish. The second occurrence is the real output of
+    # `echo END`, emitted after every queued command has completed.
+    return clean.split(BEGIN, 1)[1].rsplit(END, 1)[0]
 
 
 def build_records(output: str, stats: dict[str, object]) -> list[Record]:
@@ -228,6 +268,24 @@ def build_records(output: str, stats: dict[str, object]) -> list[Record]:
             "DHCP address, default route and DNS resolution in live session",
         ),
         record("runtime_services", services, "NetworkManager and lightdm active in live session"),
+        record(
+            "network_tcp_http",
+            has(r"HTTP=200"),
+            "HTTP 200 from deb.debian.org in live session",
+        ),
+        record(
+            "network_https_tls",
+            has(r"HTTPS=200"),
+            "HTTPS 200 from deb.debian.org with validated TLS in live session",
+        ),
+        record(
+            "network_recovery",
+            has(r"LINKDOWN_CARRIER=0")
+            and has(r"LINKUP_CARRIER=1")
+            and has(r"inet\s+(?:10|172|192)\.")
+            and has(r"deb\.debian\.org"),
+            "QEMU monitor link down/up restored carrier, DHCP address and DNS",
+        ),
     ]
 
 
@@ -245,7 +303,9 @@ def write_report(
         "product": "LX OS",
         "version": read_version(repo_root()),
         "timestamp_utc": utc_now(),
-        "evidence_method": "QEMU/UEFI serial shell commands and QEMU monitor screendump",
+        "evidence_method": (
+            "QEMU/UEFI serial shell commands, QEMU monitor screendump and monitor link toggle"
+        ),
         "iso": str(iso),
         "iso_sha256": sha256_file(iso),
         "screenshot": str(screenshot),
@@ -319,11 +379,37 @@ def main(argv: list[str] | None = None) -> int:
             "ip -4 addr show scope global",
             "ip route",
             "getent hosts deb.debian.org",
+            "curl -sS -o /dev/null -w 'HTTP=%{http_code}\\n' --max-time 12 http://deb.debian.org/",
+            "curl -sS -o /dev/null -w 'HTTPS=%{http_code}\\n' --max-time 12 https://deb.debian.org/",
+        ):
+            session.send(cmd)
+            time.sleep(0.25)
+        # HTTPS curl may take up to 12s; wait for it before touching the link.
+        time.sleep(16)
+        # The live user has no CAP_NET_ADMIN, so link state is toggled from the
+        # isolated QEMU monitor instead of inside the guest shell.
+        link_info = monitor_command(monitor, "info network")
+        match = re.search(r"([A-Za-z0-9_.#-]+):\s+index=\d+,type=nic", link_info)
+        if not match:
+            raise RuntimeError(f"could not identify guest NIC from QEMU monitor: {link_info[:200]}")
+        nic = match.group(1)
+        monitor_command(monitor, f"set_link {nic} off")
+        time.sleep(2)
+        session.send("printf 'LINKDOWN_CARRIER=%s\\n' \"$(cat /sys/class/net/ens3/carrier)\"")
+        time.sleep(1)
+        monitor_command(monitor, f"set_link {nic} on")
+        time.sleep(8)
+        for cmd in (
+            "printf 'LINKUP_CARRIER=%s\\n' \"$(cat /sys/class/net/ens3/carrier)\"",
+            "ip -4 addr show scope global",
+            "getent hosts deb.debian.org",
         ):
             session.send(cmd)
             time.sleep(0.25)
         session.send(f"echo {END}")
-        if not session.wait_for(END, 30):
+        # First END is the echoed input; the second is the command's real
+        # output and proves every queued command (HTTPS, link recovery) ran.
+        if not session.wait_for_count(END, 2, 45):
             raise RuntimeError("runtime command block did not complete")
         time.sleep(1)
         captured = capture_screenshot(monitor, screenshot, 30)
