@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Report Live Session boot evidence from the QEMU serial log.
+
+set -uo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-test-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-test-live [--output-dir DIR]
+
+Reads the report produced by lxos-test-iso and reports Live Session state.
+Does not convert blocked/not-tested results into PASS.
+EOF
+}
+
+ROOT="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || { echo "root not found" >&2; exit 1; }
+OUTPUT_DIR="${ROOT}/build/test"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+LXOS_TEST_REPORT="${OUTPUT_DIR}/reports/live-session.json"
+SOURCE_REPORT="${OUTPUT_DIR}/reports/qemu-iso.json"
+mkdir -p "${OUTPUT_DIR}/reports"
+
+if [[ ! -f "$SOURCE_REPORT" ]]; then
+    lxos_record "Live boot" BLOCKED "run lxos-test-iso first"
+    lxos_record "Live Session" NOT_TESTED "no boot evidence"
+    lxos_write_report
+    echo "STATUS: BLOCKED (see $LXOS_TEST_REPORT)"
+    exit 1
+fi
+
+STATUS="$(python3 -c '
+import json,sys
+try:
+    data=json.load(open(sys.argv[1],encoding="utf-8"))
+except (OSError,ValueError):
+    print("BLOCKED"); raise SystemExit
+for check in data.get("checks",[]):
+    if check["name"]=="Kernel + Live boot evidence":
+        print(check["status"]); break
+else:
+    print("NOT_TESTED")
+' "$SOURCE_REPORT")"
+
+case "$STATUS" in
+    PASS) lxos_record "Live boot" PASS "boot evidence present in QEMU serial log" ;;
+    WARN) lxos_record "Live boot" WARN "boot evidence weak; interactive verification needed" ;;
+    *) lxos_record "Live boot" BLOCKED "no successful Live boot evidence" ;;
+esac
+lxos_record "Live Session" NOT_TESTED "interactive login/desktop not proven by serial log"
+lxos_write_report
+[[ "$STATUS" == "PASS" ]]

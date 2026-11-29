@@ -1,0 +1,31 @@
+# LX OS 0.2 — XFCE desktop
+# Curated, not the whole xfce4-goodies metapackage. Core XFCE comes from
+# xfce4; only verified useful additions are listed explicitly.
+
+xfce4
+xfce4-terminal
+xfce4-settings
+xfce4-session
+xfwm4
+xfce4-panel
+xfce4-appfinder
+xfce4-notifyd
+xfce4-screenshooter
+xfce4-taskmanager
+xfce4-power-manager
+xfce4-whiskermenu-plugin
+xfce4-clipman-plugin
+thunar
+thunar-volman
+gvfs
+gvfs-backends
+udisks2
+upower
+polkitd
+lightdm
+lightdm-gtk-greeter
+xorg
+xserver-xorg
+xserver-xorg-video-all
+xserver-xorg-input-all
+mesa-utils

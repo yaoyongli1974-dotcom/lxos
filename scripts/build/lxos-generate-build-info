@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Generate build/iso/build-info.json from real build inputs.
+
+set -euo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-generate-build-info --iso PATH [--output-dir DIR]
+                                [--build-id ID] [--live-build-version VERSION]
+                                [--timestamp UTC]
+
+Generates build-info.json. Defaults for build ID and live-build version are
+derived at run time; no build identity is hardcoded.
+EOF
+}
+
+ISO=""
+OUTPUT_DIR="${ROOT:-$(lxos_repo_root)}/build/iso"
+BUILD_ID=""
+LB_VERSION=""
+TIMESTAMP=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --iso) ISO="${2:?--iso needs a value}"; shift 2 ;;
+        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --build-id) BUILD_ID="$2"; shift 2 ;;
+        --live-build-version) LB_VERSION="$2"; shift 2 ;;
+        --timestamp) TIMESTAMP="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) lxos_die "unknown option: $1" ;;
+    esac
+done
+
+[[ -n "$ISO" ]] || { usage >&2; lxos_die "--iso is required"; }
+ROOT="$(lxos_repo_root)"
+OUTPUT_DIR="${OUTPUT_DIR#${ROOT}/}"
+[[ "$OUTPUT_DIR" == /* ]] || OUTPUT_DIR="${ROOT}/${OUTPUT_DIR}"
+
+COMMIT="$(lxos_git_commit "$ROOT")"
+[[ -n "$BUILD_ID" ]] || BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-${COMMIT:0:8}"
+if [[ -z "$LB_VERSION" ]]; then
+    command -v lb >/dev/null 2>&1 || lxos_die "live-build not installed; cannot record real version"
+    LB_VERSION="$(lb version 2>&1 | head -n 1)"
+fi
+
+declare -a ARGS=(
+    --root "$ROOT"
+    --iso "$ISO"
+    --build-id "$BUILD_ID"
+    --live-build-version "$LB_VERSION"
+    --output "${OUTPUT_DIR}/build-info.json"
+)
+if [[ -n "$TIMESTAMP" ]]; then
+    ARGS+=(--timestamp "$TIMESTAMP")
+fi
+
+python3 "${ROOT}/tools/build_info.py" "${ARGS[@]}"

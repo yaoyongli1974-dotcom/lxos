@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# LX OS live-build cleanup entry point.
+#
+# Safety rules: clean only inside the live-build directory; never accept a
+# destructive path from user input; never remove final ISO artifacts here.
+
+set -euo pipefail
+
+AUTO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+LIVE_BUILD_DIR="$(cd -- "${AUTO_DIR}/.." && pwd)"
+REPO_ROOT="$(cd -- "${AUTO_DIR}/../../.." && pwd)"
+
+# shellcheck source=../../../scripts/build/lxos-common
+source "${REPO_ROOT}/scripts/build/lxos-common"
+
+[[ "$LIVE_BUILD_DIR" == "${REPO_ROOT}/config/live-build" ]] || \
+    lxos_die "拒绝在非预期目录执行清理: ${LIVE_BUILD_DIR}"
+
+LEVEL="${1:-normal}"
+case "$LEVEL" in
+    normal|cache|all) ;;
+    *) lxos_die "未知清理级别: ${LEVEL} (可用: normal|cache|all)" ;;
+esac
+
+lxos_require_cmd lb
+
+cd "$LIVE_BUILD_DIR"
+
+case "$LEVEL" in
+    normal)
+        lb clean
+        ;;
+    cache)
+        lb clean --cache
+        ;;
+    all)
+        lb clean --purge
+        ;;
+esac
+
+printf 'live-build clean (%s) completed in %s\n' "$LEVEL" "$LIVE_BUILD_DIR"

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Generate LX OS identity from build-time inputs written by auto/config.
+# Debian's own /etc/os-release is deliberately left untouched so that the
+# Debian base remains correctly identifiable.
+
+set -eu
+
+VERSION_FILE=/etc/lxos/lxos-version
+COMMIT_FILE=/etc/lxos/lxos-commit
+
+[ -s "$VERSION_FILE" ] || { echo "missing $VERSION_FILE" >&2; exit 1; }
+VERSION=$(cat "$VERSION_FILE")
+COMMIT=unknown
+[ -s "$COMMIT_FILE" ] && COMMIT=$(cat "$COMMIT_FILE")
+
+cat > /etc/lxos-release <<EOF
+LXOS_NAME=LX OS
+LXOS_VERSION=${VERSION}
+LXOS_BASE=Debian
+LXOS_BASE_VERSION=13
+LXOS_CODENAME=trixie
+LXOS_ARCH=amd64
+LXOS_DESKTOP=XFCE
+LXOS_SYSTEM_LANGUAGE=zh_CN.UTF-8
+LXOS_BUILD_COMMIT=${COMMIT}
+EOF
+chmod 0644 /etc/lxos-release
+
+mkdir -p /usr/share/doc/lxos-release
+cat > /usr/share/doc/lxos-release/README <<'EOF'
+LX OS system identity
+=====================
+
+/etc/lxos-release describes the LX OS layer of this live system.
+Debian base identity remains authoritative in /etc/os-release and
+/etc/debian_version. Do not edit Debian core identification files.
+EOF

@@ -5,12 +5,14 @@ TOOLS := tools
 DIST := dist
 
 .PHONY: help install-dev lint format format-check typecheck test project-check \
-        doc-check build package-check check pre-commit clean
+        doc-check build package-check check pre-commit clean \
+        build-env-check iso-config-check iso-build iso-clean iso-validate \
+        iso-manifest iso-test
 
 .DEFAULT_GOAL := help
 
 help:
-	@echo "LX OS 0.1 development targets:"
+	@echo "LX OS 0.2 development targets:"
 	@echo "  make help           Show this help"
 	@echo "  make install-dev    Install the package and dev dependencies in editable mode"
 	@echo "  make lint           Run Ruff lint checks"
@@ -25,6 +27,15 @@ help:
 	@echo "  make check          Run the full local quality gate"
 	@echo "  make pre-commit     Run all pre-commit hooks"
 	@echo "  make clean          Remove build artifacts and tool caches"
+	@echo ""
+	@echo "ISO targets (require live-build / QEMU; never part of 'make check'):"
+	@echo "  make build-env-check  Read-only ISO build environment check"
+	@echo "  make iso-config-check Validate live-build configuration without building"
+	@echo "  make iso-build        Build the Debian 13 live ISO (root or sudo required)"
+	@echo "  make iso-clean        Safely clean live-build state under config/live-build"
+	@echo "  make iso-validate     Validate an existing ISO and its metadata"
+	@echo "  make iso-manifest     Generate package manifest from a real chroot (DPKG_STATUS=...)"
+	@echo "  make iso-test         QEMU/UEFI boot test (BLOCKED when QEMU/OVMF are absent)"
 
 install-dev:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -57,6 +68,31 @@ package-check:
 	$(PYTHON) $(TOOLS)/package_check.py $(DIST)
 
 check: lint format-check typecheck test project-check doc-check build package-check
+
+# ---- ISO / Live Build targets -------------------------------------------------
+# Deliberately excluded from `check`: they need live-build, root privileges and
+# QEMU, and must never be reported as PASS by the pure-Python quality gate.
+
+build-env-check:
+	./scripts/build/lxos-check-build-env
+
+iso-config-check:
+	./config/live-build/auto/config --check
+
+iso-build:
+	./scripts/build/lxos-build-iso $(ISO_BUILD_ARGS)
+
+iso-clean:
+	./scripts/build/lxos-clean-build
+
+iso-validate:
+	./scripts/build/lxos-validate-iso
+
+iso-manifest:
+	./scripts/build/lxos-generate-manifest --dpkg-status "$(DPKG_STATUS)"
+
+iso-test:
+	./scripts/test/lxos-test-iso
 
 pre-commit:
 	$(PYTHON) -m pre_commit run --all-files

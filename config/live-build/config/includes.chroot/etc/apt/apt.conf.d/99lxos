@@ -1,0 +1,6 @@
+// LX OS 0.2 baseline APT policy.
+// Signature verification and validity checks are explicitly kept enabled.
+APT::Install-Recommends "true";
+APT::Install-Suggests "false";
+APT::Get::AllowUnauthenticated "false";
+Acquire::Check-Valid-Until "true";

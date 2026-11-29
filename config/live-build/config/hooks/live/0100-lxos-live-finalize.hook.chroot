@@ -1,0 +1,14 @@
+#!/bin/sh
+# Runtime enforcement for the Live Session. Executed by live-config at boot.
+
+set -eu
+
+# Defensive: even if some component grants unrestricted sudo, remove it.
+rm -f /etc/sudoers.d/live 2>/dev/null || true
+if id lxos >/dev/null 2>&1; then
+    gpasswd -d lxos sudo >/dev/null 2>&1 || true
+    mkdir -p /home/lxos/.config/fcitx5
+    cp -n /etc/skel/.config/fcitx5/config /home/lxos/.config/fcitx5/config 2>/dev/null || true
+    cp -n /etc/skel/.config/fcitx5/profile /home/lxos/.config/fcitx5/profile 2>/dev/null || true
+    chown -R lxos:lxos /home/lxos/.config 2>/dev/null || true
+fi

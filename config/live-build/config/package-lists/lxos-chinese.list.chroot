@@ -1,0 +1,12 @@
+# LX OS 0.2 — Simplified Chinese environment
+# Verified in Debian trixie: fcitx5-configtool and fcitx5-gtk do NOT exist;
+# GTK/Qt integration is provided by the frontend modules below.
+
+locales
+fonts-noto-cjk
+fcitx5
+fcitx5-chinese-addons
+fcitx5-frontend-gtk3
+fcitx5-frontend-gtk4
+fcitx5-frontend-qt5
+fcitx5-config-qt

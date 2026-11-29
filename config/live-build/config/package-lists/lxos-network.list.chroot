@@ -1,0 +1,7 @@
+# LX OS 0.2 — Network management (NetworkManager only)
+# DNS tools live in lxos-base.list.chroot to avoid duplicate entries.
+
+network-manager
+network-manager-gnome
+wpasupplicant
+wireless-tools

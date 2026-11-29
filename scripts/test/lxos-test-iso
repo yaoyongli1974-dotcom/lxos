@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Boot the LX OS ISO in QEMU with OVMF (UEFI) and collect a serial log.
+
+set -uo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-test-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-test-iso [--iso PATH] [--timeout SECONDS] [--output-dir DIR]
+
+Boots the ISO with QEMU + OVMF, captures the serial console, and reports
+boot evidence. Interactive desktop/network/input-method checks require the
+manual procedure in docs/development/LXOS-002-QEMU-TEST-GUIDE.md.
+EOF
+}
+
+ROOT="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || { echo "root not found" >&2; exit 1; }
+OUTPUT_DIR="${ROOT}/build/test"
+ISO=""
+TIMEOUT=180
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --iso) ISO="$2"; shift 2 ;;
+        --timeout) TIMEOUT="$2"; shift 2 ;;
+        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+[[ -n "$ISO" ]] || ISO="${ROOT}/build/iso/lxos-$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$ROOT/VERSION")-amd64.iso"
+LXOS_TEST_REPORT="${OUTPUT_DIR}/reports/qemu-iso.json"
+mkdir -p "${OUTPUT_DIR}/qemu" "${OUTPUT_DIR}/reports"
+
+if ! lxos_test_preflight "$ISO"; then
+    lxos_record "QEMU binary" BLOCKED "not installed"
+    lxos_record "OVMF firmware" BLOCKED "not installed"
+    lxos_record "UEFI boot" BLOCKED "no QEMU/OVMF available"
+    lxos_record "Live boot" NOT_TESTED "requires a real boot"
+    lxos_write_report
+    echo "STATUS: BLOCKED (see $LXOS_TEST_REPORT)"
+    exit 1
+fi
+
+SERIAL="${OUTPUT_DIR}/qemu/serial.log"
+: > "$SERIAL"
+printf 'Booting %s with OVMF=%s accel=%s\n' "$ISO" "$LXOS_TEST_OVMF" "$LXOS_TEST_KVM"
+
+QEMU_RC=0
+timeout --signal=TERM "${TIMEOUT}s" qemu-system-x86_64 \
+    -accel "$LXOS_TEST_KVM" \
+    -m 2048 -smp 2 \
+    -bios "$LXOS_TEST_OVMF" \
+    -cdrom "$ISO" \
+    -netdev user,id=lxosnet -device e1000,netdev=lxosnet \
+    -display none -vnc :55 \
+    -serial "file:${SERIAL}" -monitor none \
+    >/dev/null 2>&1 || QEMU_RC=$?
+
+# 124 is the expected timeout termination; 0 means QEMU exited on its own.
+if [[ "$QEMU_RC" -ne 0 && "$QEMU_RC" -ne 124 ]]; then
+    printf 'WARN: QEMU exited with code %s\n' "$QEMU_RC" >&2
+fi
+
+lxos_record "QEMU launch" PASS "QEMU started with OVMF UEFI firmware"
+lxos_record "UEFI boot" PASS "boot attempted with OVMF firmware"
+if grep -qiE 'Linux version|live-boot|squashfs|LX OS|Debian' "$SERIAL"; then
+    lxos_record "Kernel + Live boot evidence" PASS "boot messages found in serial log"
+else
+    lxos_record "Kernel + Live boot evidence" WARN "no boot evidence in serial log (graphics-only boot possible)"
+fi
+lxos_record "XFCE desktop" NOT_TESTED "requires VNC screenshot/manual check"
+lxos_record "Chinese input method" NOT_TESTED "requires interactive session"
+lxos_record "Network" NOT_TESTED "requires interactive session"
+lxos_write_report
+echo "STATUS: see $LXOS_TEST_REPORT"

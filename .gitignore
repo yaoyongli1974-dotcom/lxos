@@ -30,6 +30,7 @@ htmlcov/
 # ---------------------------------------------------------------------------
 /build/*
 !/build/README.md
+!/build/.gitkeep
 dist/
 
 # ---------------------------------------------------------------------------
@@ -41,6 +42,10 @@ dist/
 *.qcow2
 *.deb
 *.rpm
+
+# Live Build generated metadata (derived from VERSION and git HEAD)
+/config/live-build/config/includes.chroot/etc/lxos/lxos-version
+/config/live-build/config/includes.chroot/etc/lxos/lxos-commit
 
 # ---------------------------------------------------------------------------
 # Editors / IDEs

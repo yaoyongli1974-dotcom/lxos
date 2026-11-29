@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Validate an LX OS ISO and write validation-report.json.
+
+set -euo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-validate-iso [--iso PATH] [--output-dir DIR] [--json]
+
+Runs structural checks (ISO type, SHA256, kernel, initramfs, squashfs,
+bootloaders, live boot config, build info, manifest). Runtime checks are
+reported as NOT_TESTED and are never converted to PASS.
+EOF
+}
+
+ROOT="$(lxos_repo_root)"
+OUTPUT_DIR="${ROOT}/build/iso"
+ISO=""
+EXPECTED_VERSION=""
+JSON_FLAG=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --iso) ISO="$2"; shift 2 ;;
+        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --expected-version) EXPECTED_VERSION="$2"; shift 2 ;;
+        --json) JSON_FLAG="--json"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) lxos_die "unknown option: $1" ;;
+    esac
+done
+
+[[ -n "$ISO" ]] || ISO="${OUTPUT_DIR}/$(lxos_iso_filename "$ROOT")"
+[[ -f "$ISO" ]] || lxos_die "ISO not found: ${ISO}"
+
+declare -a ARGS=(--root "$ROOT" --iso "$ISO" --output-dir "$OUTPUT_DIR" --report "${OUTPUT_DIR}/validation-report.json")
+[[ -n "$EXPECTED_VERSION" ]] && ARGS+=(--expected-version "$EXPECTED_VERSION")
+[[ -n "$JSON_FLAG" ]] && ARGS+=("$JSON_FLAG")
+
+python3 "${ROOT}/tools/iso_check.py" "${ARGS[@]}"

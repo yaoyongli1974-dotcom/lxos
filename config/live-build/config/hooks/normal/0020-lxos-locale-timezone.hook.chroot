@@ -1,0 +1,20 @@
+#!/bin/sh
+# Configure Simplified Chinese locale and Asia/Shanghai timezone.
+# Times recorded in build artifacts use UTC on the build host; the in-image
+# timezone only affects the Live Session's local clock display.
+
+set -eu
+
+if ! grep -q '^zh_CN.UTF-8 UTF-8' /etc/locale.gen 2>/dev/null; then
+    printf 'zh_CN.UTF-8 UTF-8\n' >> /etc/locale.gen
+fi
+sed -i 's/^# *zh_CN\.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' /etc/locale.gen
+locale-gen zh_CN.UTF-8
+
+cat > /etc/default/locale <<'EOF'
+LANG=zh_CN.UTF-8
+LANGUAGE=zh_CN:zh
+EOF
+
+printf 'Asia/Shanghai\n' > /etc/timezone
+ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime

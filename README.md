@@ -2,9 +2,10 @@
 
 LX OS 是一款规划中的、基于 Debian Stable 的自主 Linux 桌面发行版，方向为轻量化、现代化桌面体验、普通用户友好、中文环境友好、系统应用自主研发与 AI 辅助。
 
-> **项目状态：研发初始化阶段（0.1 Project Foundation）。**
-> 当前仓库只包含工程基线（目录、规范、Python 元信息、测试、工具链、CI 与文档）。
-> **尚无桌面环境、ISO、硬件支持验证、AI 助手或系统更新功能。**
+> **项目状态：0.2 Debian Base（ISO 构建管线已实现，实际 ISO 构建 BLOCKED）。**
+> 仓库包含 0.1 工程基线，以及 Debian Live Build 配置、构建/校验/测试脚本与相关文档。
+> **当前工作环境缺少 live-build/QEMU 等工具，尚未产出真实可启动 ISO；未进行硬件验证、
+> AI 助手或系统更新功能开发。**
 
 ## 1. 项目介绍与目标
 
@@ -16,7 +17,7 @@ LX OS 是一款规划中的、基于 Debian Stable 的自主 Linux 桌面发行�
 
 ## 3. 当前研发阶段
 
-版本 `0.1.0-dev`，阶段 `DEVELOPMENT`。规划版本与状态见 [路线图](docs/product/ROADMAP.md)。
+版本 `0.2.0-dev`，阶段 `DEVELOPMENT`。规划版本与状态见 [路线图](docs/product/ROADMAP.md)。
 
 ## 4. Debian 技术路线
 
@@ -24,7 +25,7 @@ LX OS 是一款规划中的、基于 Debian Stable 的自主 Linux 桌面发行�
 
 ## 5. 主要技术栈
 
-Debian Stable、APT / DEB、XFCE（规划）、Python 3、GTK4 / PyGObject（规划）、systemd（规划）、Debian Live Build（规划）、pytest、Ruff、mypy、pre-commit、GitHub Actions。当前已落地的只有 Python 工程工具链与 CI 配置。
+Debian Stable 13、APT / DEB、XFCE + LightDM（Live Build 配置已落地）、zh_CN.UTF-8 + Fcitx5、Python 3、systemd、Debian Live Build（配置与脚本已落地）、QEMU/UEFI 测试脚本、pytest、Ruff、mypy、pre-commit、GitHub Actions。
 
 ## 6. 研发路线图
 
@@ -74,26 +75,54 @@ make check
 
 依次执行 Lint、格式检查、类型检查、测试、项目自检、文档检查、包构建与包验证；失败返回非零状态。详见 [质量门禁](docs/development/QUALITY_GATES.md)。
 
-## 13. 参与开发
+## 13. ISO 构建与测试（0.2）
+
+构建管线已实现，但**实际 ISO 构建需要显式安装 live-build 等依赖**（本任务禁止静默修改宿主机），
+当前环境状态为 BLOCKED。只读预检与配置校验可随时执行：
+
+```sh
+make iso-config-check
+make build-env-check
+```
+
+依赖安装后，由维护者显式执行：
+
+```sh
+make iso-build ISO_BUILD_ARGS="--with-sudo"
+make iso-validate
+make iso-test
+```
+
+相关文档：[初始审计](docs/development/LXOS-002-INITIAL-AUDIT.md) ·
+[构建指南](docs/development/LXOS-002-BUILD-GUIDE.md) ·
+[QEMU 测试指南](docs/development/LXOS-002-QEMU-TEST-GUIDE.md) ·
+[软件包审计](docs/development/LXOS-002-PACKAGE-AUDIT.md) ·
+[Live Build 架构](docs/architecture/LXOS_LIVE_BUILD_ARCHITECTURE.md) ·
+[验收报告](docs/development/rc/LXOS-002-ACCEPTANCE-REPORT.md) ·
+[0.2.0-dev 构建说明](docs/releases/LXOS-0.2.0-dev-BUILD-NOTES.md)。
+
+## 14. 参与开发
 
 阅读 [贡献规范](CONTRIBUTING.md)、[编码规范](docs/development/CODING_STANDARDS.md)、[测试规范](docs/development/TESTING.md) 与 [质量门禁](docs/development/QUALITY_GATES.md)；Issue 与 PR 使用仓库模板。
 
-## 14. AI 辅助开发
+## 15. AI 辅助开发
 
 AI 必须遵循 [AI 开发规范](docs/development/AI_DEVELOPMENT_WORKFLOW.md) 与 [OpenCode 项目规则](.opencode/rules/lx-os-development.md)：先审查、不重复开发、不删除测试、不自动 Push/Release、不虚报结果。
 
-## 15. 安全政策
+## 16. 安全政策
 
 漏洞报告方式与处理流程见 [SECURITY.md](SECURITY.md)，工程安全基线见 [安全基线](docs/security/SECURITY_BASELINE.md)。
 
-## 16. 许可证
+## 17. 许可证
 
 项目许可证**待项目所有者确认**，本轮未创建正式 `LICENSE` 文件。候选方案分析见最终交付报告。LX OS 不包含上游软件版权；Debian 及各上游组件适用其各自许可证。
 
-## 17. 当前未实现功能
+## 18. 当前未实现 / 未验证
 
-桌面环境定制、自研 GUI 应用、系统服务与能力 API、AI 助手、DEB 系统包、ISO 构建、安装器、系统更新、硬件兼容性验证、虚拟机/真实硬件测试——全部未实现。
+- ISO 构建管线已实现，但**真实 ISO 未产出**（缺少 live-build 等依赖，状态 BLOCKED）；
+- QEMU/UEFI 启动、桌面与中文输入运行时验证未执行（缺少 QEMU/OVMF）；
+- 自研 GUI 应用、系统服务与能力 API、AI 助手、DEB 系统包、安装器、系统更新、硬件兼容性验证均未实现。
 
-## 18. 其他文档
+## 19. 其他文档
 
 [系统架构](docs/architecture/SYSTEM_ARCHITECTURE.md) · [ADR 索引](docs/architecture/ARCHITECTURE_DECISIONS.md) · [初始仓库审查](docs/development/INITIAL_REPOSITORY_AUDIT.md) · [设计系统](docs/design/DESIGN_SYSTEM.md) · [构建总览](docs/build/BUILD_OVERVIEW.md) · [发布策略](docs/product/RELEASE_POLICY.md) · [发布清单](docs/release/RELEASE_CHECKLIST.md) · [硬件兼容性](docs/hardware/HARDWARE_COMPATIBILITY.md) · [变更日志](CHANGELOG.md) · [行为准则](CODE_OF_CONDUCT.md)

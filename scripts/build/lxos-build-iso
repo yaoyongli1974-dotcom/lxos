@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Build the LX OS Debian 13 live ISO. Fails loudly; never reports fake success.
+
+set -euo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-build-iso [options]
+
+Options:
+  --help            Show this help
+  --clean           Run a safe live-build clean before configuring
+  --no-cache        Disable live-build caches (LXOS_CACHE=false)
+  --output DIR      Output directory (default: build/iso)
+  --verbose         verbose live-build configuration
+  --with-sudo       Explicitly allow non-interactive sudo for `lb build`
+  --force           Overwrite an existing ISO in the output directory
+EOF
+}
+
+ROOT="$(lxos_repo_root)"
+LIVE_DIR="${ROOT}/config/live-build"
+OUTPUT_DIR="${ROOT}/build/iso"
+CLEAN=0
+NO_CACHE=0
+VERBOSE=0
+WITH_SUDO=0
+FORCE=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --clean) CLEAN=1; shift ;;
+        --no-cache) NO_CACHE=1; shift ;;
+        --output) OUTPUT_DIR="$2"; shift 2 ;;
+        --verbose) VERBOSE=1; shift ;;
+        --with-sudo) WITH_SUDO=1; shift ;;
+        --force) FORCE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; lxos_die "unknown option: $1" ;;
+    esac
+done
+
+VERSION="$(lxos_version "$ROOT")"
+COMMIT="$(lxos_git_commit "$ROOT")"
+ISO_NAME="$(lxos_iso_filename "$ROOT")"
+[[ "$OUTPUT_DIR" == /* ]] || OUTPUT_DIR="${ROOT}/${OUTPUT_DIR}"
+mkdir -p "$OUTPUT_DIR"
+LOG="${OUTPUT_DIR}/build.log"
+
+log() { printf '%s\n' "$*" | tee -a "$LOG"; }
+run() {
+    log "+ $*"
+    "$@" 2>&1 | tee -a "$LOG"
+    local rc=${PIPESTATUS[0]}
+    if [[ "$rc" -ne 0 ]]; then
+        log "FAILED (exit ${rc}): $*"
+        exit "$rc"
+    fi
+}
+
+log "LX OS ISO build started at $(lxos_utc_now)"
+log "Version: ${VERSION}"
+log "Git commit: ${COMMIT}"
+log "Output: ${OUTPUT_DIR}"
+
+run "${ROOT}/scripts/build/lxos-check-build-env"
+
+if [[ "$CLEAN" -eq 1 ]]; then
+    run "${LIVE_DIR}/auto/clean" normal
+fi
+
+declare -a CONFIG_ENV=(env)
+[[ "$NO_CACHE" -eq 1 ]] && CONFIG_ENV+=(LXOS_CACHE=false)
+[[ "$VERBOSE" -eq 1 ]] && CONFIG_ENV+=(LXOS_VERBOSE=1)
+run "${CONFIG_ENV[@]}" "${LIVE_DIR}/auto/config"
+
+if [[ $EUID -eq 0 ]]; then
+    run env LXOS_ALLOW_ROOT=1 LXOS_BUILD_LOG="$LOG" "${LIVE_DIR}/auto/build"
+elif [[ "$WITH_SUDO" -eq 1 ]]; then
+    command -v sudo >/dev/null 2>&1 || lxos_die "sudo 未安装，无法执行 lb build"
+    run sudo -n env LXOS_ALLOW_ROOT=1 LXOS_BUILD_LOG="$LOG" "${LIVE_DIR}/auto/build"
+else
+    lxos_die "live-build 需要 root：请以普通用户加 --with-sudo 运行，或在专用环境显式设置 LXOS_ALLOW_ROOT=1"
+fi
+
+BUILT_ISO=""
+while IFS= read -r -d '' candidate; do
+    BUILT_ISO="$candidate"
+done < <(find "$LIVE_DIR" -maxdepth 1 -type f -name '*.iso' -printf '%T@ %p\n' 2>/dev/null \
+    | sort -n | cut -d' ' -f2- | while IFS= read -r line; do printf '%s\0' "$line"; done)
+
+[[ -n "$BUILT_ISO" ]] || lxos_die "lb build 未生成 ISO；构建失败"
+[[ -s "$BUILT_ISO" ]] || lxos_die "生成的 ISO 为空: ${BUILT_ISO}"
+
+FINAL_ISO="${OUTPUT_DIR}/${ISO_NAME}"
+if [[ -e "$FINAL_ISO" && "$FORCE" -ne 1 ]]; then
+    lxos_die "目标 ISO 已存在: ${FINAL_ISO}（使用 --force 才覆盖）"
+fi
+log "Copying ${BUILT_ISO} -> ${FINAL_ISO}"
+cp -- "$BUILT_ISO" "$FINAL_ISO"
+sha256sum -- "$FINAL_ISO" > "${FINAL_ISO}.sha256"
+
+run "${ROOT}/scripts/build/lxos-generate-build-info" --iso "$FINAL_ISO" --output-dir "$OUTPUT_DIR"
+
+DPKG_STATUS=""
+for candidate in \
+    "${LIVE_DIR}/chroot/var/lib/dpkg/status" \
+    "${LIVE_DIR}/rootfs/var/lib/dpkg/status"; do
+    if [[ -s "$candidate" ]]; then
+        DPKG_STATUS="$candidate"
+        break
+    fi
+done
+[[ -n "$DPKG_STATUS" ]] || lxos_die "找不到真实构建 chroot 的 dpkg status；拒绝生成伪造的软件包清单"
+run "${ROOT}/scripts/build/lxos-generate-manifest" --dpkg-status "$DPKG_STATUS" --output-dir "$OUTPUT_DIR"
+
+run "${ROOT}/scripts/build/lxos-validate-iso" --iso "$FINAL_ISO" --output-dir "$OUTPUT_DIR" --expected-version "$VERSION"
+
+log "BUILD SUCCESS at $(lxos_utc_now)"
+log "ISO: ${FINAL_ISO}"
+log "Size: $(stat -c%s "$FINAL_ISO") bytes"
+log "SHA256: $(awk '{print $1}' "${FINAL_ISO}.sha256")"
+exit 0

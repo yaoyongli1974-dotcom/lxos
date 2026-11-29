@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Clean LX OS build artifacts. Only fixed paths inside the repository build/
+# directory can ever be removed. User input is never concatenated into rm.
+
+set -euo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-clean-build [--build-cache] [--logs] [--iso] [--all] [--yes]
+
+  --build-cache   Also remove the live-build package cache.
+  --logs          Also remove build logs and test reports.
+  --iso           Also remove final ISO and SHA256 (requires --yes).
+  --all           Remove all of the above (lists paths, requires --yes).
+  --yes           Confirm deletion when --all or --iso is used.
+
+Default cleans only live-build working directories under build/live-build.
+Final ISO artifacts are never removed unless --iso or --all is given.
+EOF
+}
+
+ROOT="$(lxos_repo_root)"
+BUILD_ROOT="${ROOT}/build"
+LIVE_DIR="${BUILD_ROOT}/live-build"
+
+CACHE=0
+LOGS=0
+ISOS=0
+ALL=0
+YES=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build-cache) CACHE=1; shift ;;
+        --logs) LOGS=1; shift ;;
+        --iso) ISOS=1; shift ;;
+        --all) ALL=1; CACHE=1; LOGS=1; ISOS=1; shift ;;
+        --yes) YES=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) lxos_die "unknown option: $1" ;;
+    esac
+done
+
+safe_remove() {
+    local target="$1" resolved
+    resolved="$(realpath -m -- "$target")"
+    case "$resolved" in
+        "${BUILD_ROOT}"/*) ;;
+        *) lxos_die "拒绝清理构建目录之外的路径: ${resolved}" ;;
+    esac
+    if [[ -e "$resolved" ]]; then
+        printf 'Removing %s\n' "$resolved"
+        rm -rf -- "$resolved"
+    fi
+}
+
+WORK_DIRS=(
+    "${LIVE_DIR}/binary"
+    "${LIVE_DIR}/chroot"
+    "${LIVE_DIR}/rootfs"
+    "${LIVE_DIR}/staging"
+    "${LIVE_DIR}/image"
+)
+CACHE_DIRS=("${LIVE_DIR}/cache")
+LOG_PATHS=("${BUILD_ROOT}/iso/build.log" "${BUILD_ROOT}/test/reports")
+ISO_PATHS=()
+
+if [[ "$ISOS" -eq 1 ]]; then
+    while IFS= read -r -d '' file; do
+        ISO_PATHS+=("$file")
+    done < <(find "${BUILD_ROOT}/iso" -maxdepth 1 -type f \
+        \( -name '*.iso' -o -name '*.iso.sha256' \) -print0 2>/dev/null || true)
+fi
+
+if [[ "$ALL" -eq 1 || "$ISOS" -eq 1 ]]; then
+    printf 'The following paths will be deleted:\n'
+    printf '  %s\n' "${WORK_DIRS[@]}" "${CACHE_DIRS[@]}" "${LOG_PATHS[@]}" "${ISO_PATHS[@]}"
+    if [[ "$YES" -ne 1 ]]; then
+        if [[ ! -t 0 ]]; then
+            lxos_die "需要交互确认；非交互环境请显式添加 --yes"
+        fi
+        read -r -p "Confirm deletion? [y/N] " answer
+        [[ "$answer" == "y" || "$answer" == "Y" ]] || lxos_die "已取消"
+    fi
+fi
+
+for dir in "${WORK_DIRS[@]}"; do safe_remove "$dir"; done
+if [[ "$CACHE" -eq 1 ]]; then
+    for dir in "${CACHE_DIRS[@]}"; do safe_remove "$dir"; done
+fi
+if [[ "$LOGS" -eq 1 ]]; then
+    for path in "${LOG_PATHS[@]}"; do safe_remove "$path"; done
+fi
+if [[ "$ISOS" -eq 1 ]]; then
+    for path in "${ISO_PATHS[@]}"; do safe_remove "$path"; done
+fi
+
+printf 'Clean completed safely under %s\n' "$BUILD_ROOT"

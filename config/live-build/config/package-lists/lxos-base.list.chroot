@@ -1,0 +1,43 @@
+# LX OS 0.2 — Debian 13 base system
+# All names verified against Debian trixie archive metadata.
+# Deliberately excluded: openssh-server, server databases, web servers,
+# compiler toolchains, container runtimes.
+
+systemd
+systemd-sysv
+systemd-timesyncd
+libpam-systemd
+dbus
+dbus-x11
+sudo
+apt
+apt-utils
+ca-certificates
+curl
+wget
+gnupg
+tzdata
+bash-completion
+vim-tiny
+nano
+less
+man-db
+manpages
+procps
+psmisc
+pciutils
+usbutils
+lshw
+dmidecode
+util-linux
+iproute2
+iputils-ping
+bind9-dnsutils
+openssh-client
+rsync
+unzip
+zip
+xz-utils
+bzip2
+gzip
+file

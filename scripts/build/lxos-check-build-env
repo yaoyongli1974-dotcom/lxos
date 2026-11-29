@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Read-only build environment check. Never installs packages or modifies host.
+
+set -uo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    cat <<'EOF'
+Usage: lxos-check-build-env [--json]
+
+Checks Linux, architecture, Python, git, live-build and build tools, disk
+space, memory, build directory writability, network and QEMU/KVM test
+capability. Reports PASS / WARN / FAIL and exits non-zero on FAIL.
+Never installs packages or modifies the host.
+EOF
+    exit 0
+fi
+
+ROOT="$(lxos_repo_root)" || lxos_die "cannot locate repository root"
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+PYTHON="$(command -v python3 || printf 'MISSING')"
+GIT="$(command -v git || printf 'MISSING')"
+LB="$(command -v lb || printf 'MISSING')"
+DEBOOTSTRAP="$(command -v debootstrap || printf 'MISSING')"
+XORRISO="$(command -v xorriso || printf 'MISSING')"
+MKSQUASHFS="$(command -v mksquashfs || printf 'MISSING')"
+QEMU="$(command -v qemu-system-x86_64 || printf 'MISSING')"
+if [[ -d /usr/share/OVMF && -n "$(ls -A /usr/share/OVMF 2>/dev/null)" ]]; then
+    OVMF="present"
+else
+    OVMF="MISSING"
+fi
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    KVM="accessible"
+elif [[ -e /dev/kvm ]]; then
+    KVM="present (no access)"
+else
+    KVM="MISSING"
+fi
+
+LB_VERSION="not installed"
+if [[ "$LB" != "MISSING" ]]; then
+    LB_VERSION="$(lb version 2>&1 | head -n 1)"
+fi
+
+DISK_AVAIL="$(df -B1 "$ROOT" 2>/dev/null | tail -n 1 | awk '{print $4}')"
+[[ "$DISK_AVAIL" =~ ^[0-9]+$ ]] || DISK_AVAIL=0
+DISK_HUMAN="$(numfmt --to=iec-i --suffix=B "$DISK_AVAIL" 2>/dev/null || printf '%s bytes' "$DISK_AVAIL")"
+
+MEM_TOTAL="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+MEM_AVAIL="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+MEM_HUMAN="$(awk -v t="$MEM_TOTAL" -v a="$MEM_AVAIL" 'BEGIN {printf "total=%d MiB available=%d MiB", t/1024, a/1024}')"
+
+BUILD_DIR="${ROOT}/build"
+if [[ -d "$BUILD_DIR" && -w "$BUILD_DIR" ]]; then
+    BUILD_DIR_STATUS="writable"
+else
+    BUILD_DIR_STATUS="NOT WRITABLE"
+fi
+
+NETWORK="UNREACHABLE"
+if [[ "$(command -v curl)" != "MISSING" ]]; then
+    CODE="$(curl -fsS -m 10 -o /dev/null -w '%{http_code}' \
+        https://deb.debian.org/debian/dists/trixie/Release 2>/dev/null || printf '000')"
+    [[ "$CODE" == "200" ]] && NETWORK="reachable (HTTP ${CODE})"
+fi
+
+failures=0
+warnings=0
+note_fail() { printf '  FAIL: %s\n' "$1" >&2; failures=$((failures + 1)); }
+note_warn() { printf '  WARN: %s\n' "$1" >&2; warnings=$((warnings + 1)); }
+
+[[ "$HOST_OS" == "Linux" ]] || note_fail "宿主系统不是 Linux: ${HOST_OS}"
+[[ "$HOST_ARCH" == "x86_64" ]] || note_fail "架构不是 amd64/x86_64: ${HOST_ARCH}"
+[[ "$PYTHON" != "MISSING" ]] || note_fail "缺少 python3"
+[[ "$GIT" != "MISSING" ]] || note_fail "缺少 git"
+[[ "$LB" != "MISSING" ]] || note_fail "缺少 live-build (lb)"
+[[ "$DEBOOTSTRAP" != "MISSING" ]] || note_fail "缺少 debootstrap"
+[[ "$XORRISO" != "MISSING" ]] || note_fail "缺少 xorriso"
+[[ "$MKSQUASHFS" != "MISSING" ]] || note_fail "缺少 squashfs-tools (mksquashfs)"
+[[ "$BUILD_DIR_STATUS" == "writable" ]] || note_fail "构建目录不可写"
+[[ "$NETWORK" != "UNREACHABLE" ]] || note_warn "无法访问 Debian 官方源"
+[[ "$DISK_AVAIL" -ge 15000000000 ]] || note_warn "可用磁盘空间不足 15 GB: ${DISK_HUMAN}"
+[[ "$MEM_AVAIL" -ge 2097152 ]] || note_warn "可用内存不足 2 GiB: ${MEM_HUMAN}"
+[[ "$EUID" -ne 0 ]] || note_warn "当前为 root；建议使用普通用户 + 显式 sudo"
+[[ "$QEMU" != "MISSING" ]] || note_warn "缺少 qemu-system-x86_64（QEMU 测试不可用）"
+[[ "$OVMF" != "MISSING" ]] || note_warn "缺少 OVMF（UEFI 测试不可用）"
+[[ "$KVM" == "accessible" ]] || note_warn "KVM 设备不可直接访问: ${KVM}"
+
+if [[ "$failures" -gt 0 ]]; then
+    STATUS="FAIL"
+elif [[ "$warnings" -gt 0 ]]; then
+    STATUS="WARN"
+else
+    STATUS="PASS"
+fi
+
+cat <<EOF
+LX OS Build Environment Check
+
+Host OS: ${HOST_OS}
+Host Architecture: ${HOST_ARCH}
+Python: ${PYTHON}
+Git: ${GIT}
+Live Build: ${LB_VERSION}
+Debootstrap: ${DEBOOTSTRAP}
+Xorriso: ${XORRISO}
+Mksquashfs: ${MKSQUASHFS}
+Disk Available: ${DISK_HUMAN}
+Memory: ${MEM_HUMAN}
+Build Directory: ${BUILD_DIR_STATUS}
+Network: ${NETWORK}
+QEMU: ${QEMU}
+OVMF: ${OVMF}
+KVM: ${KVM}
+
+Status: ${STATUS}
+EOF
+
+if [[ "${1:-}" == "--json" ]]; then
+    printf '{"status":"%s","failures":%d,"warnings":%d}\n' "$STATUS" "$failures" "$warnings"
+fi
+
+[[ "$STATUS" != "FAIL" ]]

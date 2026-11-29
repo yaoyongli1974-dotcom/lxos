@@ -1,0 +1,5 @@
+[Hotkey]
+TriggerKeys=Control+space
+
+[General]
+ShareInputState=No

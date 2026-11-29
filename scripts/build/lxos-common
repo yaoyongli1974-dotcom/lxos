@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# LX OS shared shell helpers. Source this file; never execute it directly.
+#
+# All build scripts derive the version from the repository VERSION file so
+# that there is exactly one version source of truth.
+
+LXOS_PRODUCT="LX OS"
+LXOS_DEBIAN_RELEASE="13"
+LXOS_DEBIAN_CODENAME="trixie"
+LXOS_ARCHITECTURE="amd64"
+LXOS_DESKTOP="XFCE"
+LXOS_ISO_BASENAME="lxos"
+
+lxos_repo_root() {
+    local dir="${1:-${PWD}}"
+    [[ -d "$dir" ]] || return 1
+    while :; do
+        if [[ -f "$dir/VERSION" && -f "$dir/pyproject.toml" ]]; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+        [[ "$dir" == "/" ]] && break
+        dir="$(dirname "$dir")"
+    done
+    return 1
+}
+
+lxos_version() {
+    local root="${1:-$(lxos_repo_root)}" value
+    [[ -n "$root" ]] || return 1
+    value="$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "${root}/VERSION" 2>/dev/null)"
+    [[ "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || return 1
+    printf '%s\n' "$value"
+}
+
+lxos_git_commit() {
+    local root="${1:-$(lxos_repo_root)}" commit
+    commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
+    printf '%s\n' "${commit:-unknown}"
+}
+
+lxos_iso_filename() {
+    local root="${1:-$(lxos_repo_root)}"
+    printf '%s-%s-%s.iso' "$LXOS_ISO_BASENAME" "$(lxos_version "$root")" "$LXOS_ARCHITECTURE"
+}
+
+lxos_utc_now() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+lxos_die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+lxos_warn() {
+    printf 'WARN: %s\n' "$*" >&2
+}
+
+lxos_require_cmd() {
+    local cmd
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null 2>&1 || lxos_die "缺少必需命令: ${cmd}"
+    done
+}
+
+# Restrict mirror overrides to official Debian hosts. This is a deliberate
+# security control: no third-party repository may become a base system source.
+lxos_validate_debian_mirror() {
+    local url="$1" host
+    [[ "$url" =~ ^https?:// ]] || lxos_die "镜像地址必须使用 http(s): ${url}"
+    host="${url#*://}"
+    host="${host%%/*}"
+    host="${host%%:*}"
+    case "$host" in
+        deb.debian.org|security.debian.org|ftp.debian.org|*.debian.org) ;;
+        *) lxos_die "拒绝非官方 Debian 镜像: ${host}" ;;
+    esac
+}

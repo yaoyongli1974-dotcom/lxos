@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# LX OS Debian Live Build configuration entry point.
+#
+# Verified against live-build 1:20250505+deb13u1 (Debian 13 trixie). The option
+# names below were checked against that version's lb_config(1); e.g. this
+# version uses --apt apt|apt-get|aptitude plus --apt-secure true|false, NOT
+# the obsolete "--apt secure" form.
+#
+# Use "--check" to validate configuration and package lists without requiring
+# live-build to be installed. This is what CI and unit tests call.
+
+set -euo pipefail
+
+AUTO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+LIVE_BUILD_DIR="$(cd -- "${AUTO_DIR}/.." && pwd)"
+REPO_ROOT="$(cd -- "${AUTO_DIR}/../../.." && pwd)"
+
+# shellcheck source=../../../scripts/build/lxos-common
+source "${REPO_ROOT}/scripts/build/lxos-common"
+
+VERSION="$(lxos_version "${REPO_ROOT}")"
+COMMIT="$(lxos_git_commit "${REPO_ROOT}")"
+
+# Locked values: these are the product baseline and are not overridable.
+DISTRIBUTION="trixie"
+ARCHITECTURE="amd64"
+BINARY_IMAGE="iso-hybrid"
+SYSTEM="live"
+INITRAMFS="live-boot"
+INITSYSTEM="systemd"
+ARCHIVE_AREAS="main"
+DEBIAN_INSTALLER="none"
+SOURCE="false"
+
+# Allowed environment overrides (validated below).
+DEBIAN_MIRROR="${LXOS_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
+SECURITY_MIRROR="${LXOS_SECURITY_MIRROR:-http://security.debian.org/debian-security}"
+BOOTLOADERS="${LXOS_BOOTLOADERS:-syslinux grub-efi}"
+UEFI_SECURE_BOOT="${LXOS_UEFI_SECURE_BOOT:-disable}"
+CACHE="${LXOS_CACHE:-true}"
+VERBOSE="${LXOS_VERBOSE:-0}"
+
+ISO_VOLUME="LXOS_020"
+ISO_APPLICATION="LX OS ${VERSION}"
+ISO_PUBLISHER="LX OS Project"
+ISO_PREPARER="LX OS Build System"
+
+LIVE_BOOT_APPEND="boot=live components noroot username=lxos user-default-groups=audio,cdrom,dip,floppy,netdev,plugdev,users,video locales=zh_CN.UTF-8 keyboard-layouts=us"
+
+validate_config() {
+    [[ "$VERSION" == "0.2.0-dev" ]] || lxos_die "VERSION 与目标版本不一致: ${VERSION}"
+    lxos_validate_debian_mirror "$DEBIAN_MIRROR"
+    lxos_validate_debian_mirror "$SECURITY_MIRROR"
+    case "$UEFI_SECURE_BOOT" in
+        auto|enable|disable) ;;
+        *) lxos_die "非法 LXOS_UEFI_SECURE_BOOT: ${UEFI_SECURE_BOOT}" ;;
+    esac
+    case "$CACHE" in
+        true|false) ;;
+        *) lxos_die "非法 LXOS_CACHE: ${CACHE}" ;;
+    esac
+    case "$VERBOSE" in
+        0|1) ;;
+        *) lxos_die "非法 LXOS_VERBOSE: ${VERBOSE}" ;;
+    esac
+    [[ -n "$BOOTLOADERS" ]] || lxos_die "BOOTLOADERS 不能为空"
+
+    local lists=(
+        lxos-base.list.chroot
+        lxos-desktop.list.chroot
+        lxos-chinese.list.chroot
+        lxos-network.list.chroot
+        lxos-tools.list.chroot
+    )
+    local list
+    for list in "${lists[@]}"; do
+        local path="${LIVE_BUILD_DIR}/config/package-lists/${list}"
+        [[ -s "$path" ]] || lxos_die "缺少或为空的软件包清单: ${path}"
+    done
+
+    local hook
+    while IFS= read -r -d '' hook; do
+        [[ -x "$hook" ]] || lxos_die "Hook 不可执行: ${hook}"
+    done < <(find "${LIVE_BUILD_DIR}/config/hooks" -type f -name '*.hook.*' -print0 2>/dev/null || true)
+}
+
+print_config_summary() {
+    cat <<EOF
+LX OS Live Build configuration
+  Version:           ${VERSION}
+  Git commit:        ${COMMIT}
+  Distribution:      ${DISTRIBUTION} (Debian ${LXOS_DEBIAN_RELEASE})
+  Architecture:      ${ARCHITECTURE}
+  Binary image:      ${BINARY_IMAGE}
+  System:            ${SYSTEM}
+  Initramfs:         ${INITRAMFS} / init system ${INITSYSTEM}
+  Archive areas:     ${ARCHIVE_AREAS} (non-free firmware disabled by default)
+  Mirror:            ${DEBIAN_MIRROR}
+  Security mirror:   ${SECURITY_MIRROR}
+  Bootloaders:       ${BOOTLOADERS}
+  UEFI secure boot:  ${UEFI_SECURE_BOOT}
+  ISO volume:        ${ISO_VOLUME}
+  ISO application:   ${ISO_APPLICATION}
+  Cache:             ${CACHE}
+  Live boot append:  ${LIVE_BOOT_APPEND}
+EOF
+}
+
+if [[ "${1:-}" == "--check" ]]; then
+    validate_config
+    print_config_summary
+    printf 'Config check: PASS\n'
+    exit 0
+fi
+
+validate_config
+
+# Generate the in-image identity inputs from the single VERSION source. These
+# generated files are gitignored; chroot hooks consume them at build time.
+mkdir -p "${LIVE_BUILD_DIR}/config/includes.chroot/etc/lxos"
+printf '%s\n' "$VERSION" > "${LIVE_BUILD_DIR}/config/includes.chroot/etc/lxos/lxos-version"
+printf '%s\n' "$COMMIT" > "${LIVE_BUILD_DIR}/config/includes.chroot/etc/lxos/lxos-commit"
+
+lxos_require_cmd lb
+
+declare -a LB_ARGS=(
+    "--distribution=${DISTRIBUTION}"
+    "--architecture=${ARCHITECTURE}"
+    "--binary-image=${BINARY_IMAGE}"
+    "--system=${SYSTEM}"
+    "--initramfs=${INITRAMFS}"
+    "--initsystem=${INITSYSTEM}"
+    "--apt=apt"
+    "--apt-secure=true"
+    "--apt-recommends=true"
+    "--apt-indices=true"
+    "--archive-areas=${ARCHIVE_AREAS}"
+    "--debian-installer=${DEBIAN_INSTALLER}"
+    "--source=${SOURCE}"
+    "--firmware-chroot=false"
+    "--firmware-binary=false"
+    "--chroot-filesystem=squashfs"
+    "--chroot-squashfs-compression-type=zstd"
+    "--checksums=sha256"
+    "--linux-flavours=${ARCHITECTURE}"
+    "--bootloaders=${BOOTLOADERS}"
+    "--uefi-secure-boot=${UEFI_SECURE_BOOT}"
+    "--mirror-bootstrap=${DEBIAN_MIRROR}"
+    "--mirror-chroot=${DEBIAN_MIRROR}"
+    "--mirror-binary=${DEBIAN_MIRROR}"
+    "--mirror-chroot-security=${SECURITY_MIRROR}"
+    "--mirror-binary-security=${SECURITY_MIRROR}"
+    "--security=true"
+    "--updates=true"
+    "--backports=false"
+    "--cache=${CACHE}"
+    "--image-name=${LXOS_ISO_BASENAME}"
+    "--iso-volume=${ISO_VOLUME}"
+    "--iso-application=${ISO_APPLICATION}"
+    "--iso-publisher=${ISO_PUBLISHER}"
+    "--iso-preparer=${ISO_PREPARER}"
+    "--bootappend-live=${LIVE_BOOT_APPEND}"
+    "--ignore-system-defaults"
+)
+
+if [[ "$VERBOSE" == "1" ]]; then
+    LB_ARGS+=("--verbose")
+fi
+
+print_config_summary
+printf '\nRunning: lb config\n'
+cd "$LIVE_BUILD_DIR"
+lb config "${LB_ARGS[@]}"
+
+# Post-condition: lb config must have produced a usable configuration tree.
+[[ -d "${LIVE_BUILD_DIR}/config" ]] || lxos_die "lb config 未生成 config/ 目录"
+printf 'lb config: OK\n'

@@ -1,0 +1,78 @@
+name: ISO Build
+
+# Manual-only: this workflow never publishes a release, tag, commit or push.
+# It builds in a disposable GitHub runner, validates the artifact, and uploads
+# build outputs as workflow artifacts for inspection.
+on:
+  workflow_dispatch:
+    inputs:
+      no-cache:
+        description: "Disable live-build caches"
+        type: boolean
+        default: false
+      force:
+        description: "Overwrite an existing ISO artifact"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iso-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-iso:
+    name: Build and validate Debian 13 live ISO
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install build dependencies (disposable runner only)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            live-build debootstrap xorriso squashfs-tools qemu-system-x86 ovmf
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Python tooling
+        run: python -m pip install -e ".[dev]"
+
+      - name: Configuration check
+        run: make iso-config-check
+
+      - name: Build environment check
+        run: make build-env-check
+
+      - name: Build ISO
+        run: |
+          args="--with-sudo"
+          if [ "${{ inputs.no-cache }}" = "true" ]; then args="$args --no-cache"; fi
+          if [ "${{ inputs.force }}" = "true" ]; then args="$args --force"; fi
+          make iso-build ISO_BUILD_ARGS="$args"
+
+      - name: Validate ISO and metadata
+        run: make iso-validate
+
+      - name: QEMU/UEFI boot test
+        run: make iso-test
+
+      - name: Upload build outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: lxos-iso-${{ github.run_id }}
+          path: |
+            build/iso/
+            build/test/reports/
+          if-no-files-found: error

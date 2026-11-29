@@ -1,0 +1,71 @@
+"""Tests for the read-only live-build configuration check."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+AUTO_CONFIG = ROOT / "config" / "live-build" / "auto" / "config"
+
+
+def run_config(extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("LXOS_DEBIAN_MIRROR", None)
+    env.pop("LXOS_SECURITY_MIRROR", None)
+    env.pop("LXOS_CACHE", None)
+    env.pop("LXOS_BOOTLOADERS", None)
+    env.pop("LXOS_UEFI_SECURE_BOOT", None)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [str(AUTO_CONFIG), "--check"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+def test_config_check_succeeds_without_lb() -> None:
+    result = run_config()
+    assert result.returncode == 0, result.stderr
+    for expected in (
+        "trixie",
+        "amd64",
+        "iso-hybrid",
+        "syslinux grub-efi",
+        "noroot username=lxos",
+        "Config check: PASS",
+    ):
+        assert expected in result.stdout, expected
+
+
+def test_config_reads_version_from_version_file() -> None:
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert version == "0.2.0-dev"
+    result = run_config()
+    assert version in result.stdout
+
+
+def test_config_rejects_unofficial_mirror() -> None:
+    result = run_config({"LXOS_DEBIAN_MIRROR": "http://mirror.example.org/debian"})
+    assert result.returncode != 0
+    assert "拒绝非官方 Debian 镜像" in result.stderr
+
+
+def test_config_rejects_invalid_secure_boot_value() -> None:
+    result = run_config({"LXOS_UEFI_SECURE_BOOT": "maybe"})
+    assert result.returncode != 0
+    assert "LXOS_UEFI_SECURE_BOOT" in result.stderr
+
+
+def test_config_never_disables_package_authentication() -> None:
+    text = AUTO_CONFIG.read_text(encoding="utf-8")
+    assert "--chroot-filesystem=squashfs" in text
+    assert "--apt-secure=true" in text
+    assert "--apt-secure false" not in text
+    assert "apt-secure=false" not in text

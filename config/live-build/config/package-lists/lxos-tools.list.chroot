@@ -1,0 +1,11 @@
+# LX OS 0.2 — Browser and audio stack
+# firefox-esr comes from Debian trixie main/security; no third-party
+# download scripts are used. Chromium is also available from official Debian
+# security but Firefox ESR is the verified default.
+
+firefox-esr
+pipewire
+pipewire-pulse
+wireplumber
+pipewire-alsa
+alsa-utils

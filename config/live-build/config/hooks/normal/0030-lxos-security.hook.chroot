@@ -1,0 +1,21 @@
+#!/bin/sh
+# Remove host-derived secrets and transient state from the image.
+# This runs inside the build chroot only; it never touches the host.
+
+set -eu
+
+# Root must never have a usable password in the Live image.
+passwd -l root >/dev/null 2>&1 || true
+usermod -p '*' root >/dev/null 2>&1 || true
+
+# No host SSH host keys, private keys, or shell history in the image.
+rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub 2>/dev/null || true
+find /root /home -maxdepth 3 -type f \( -name '.bash_history' -o -name '.zsh_history' \) -delete 2>/dev/null || true
+
+# Machine IDs must be regenerated on first boot of each Live Session.
+rm -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
+
+# Drop downloaded package indices to reduce image size and avoid carrying
+# host-specific proxy or mirror state. Signature verification stays enabled.
+rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+mkdir -p /var/lib/apt/lists/partial /var/cache/apt/archives/partial

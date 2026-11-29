@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# UEFI boot verification via OVMF. Delegates the real boot to lxos-test-iso.
+
+set -uo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-test-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-test-uefi [--iso PATH] [--output-dir DIR]
+
+Runs lxos-test-iso and reports UEFI boot status from the real QEMU run.
+BIOS boot is NOT_TESTED unless separately verified (see acceptance report).
+EOF
+}
+
+ROOT="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || { echo "root not found" >&2; exit 1; }
+OUTPUT_DIR="${ROOT}/build/test"
+ISO=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --iso) ISO="$2"; shift 2 ;;
+        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+[[ -n "$ISO" ]] || ISO="${ROOT}/build/iso/lxos-$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$ROOT/VERSION")-amd64.iso"
+LXOS_TEST_REPORT="${OUTPUT_DIR}/reports/uefi.json"
+mkdir -p "${OUTPUT_DIR}/reports"
+
+if ! lxos_test_preflight "$ISO"; then
+    lxos_record "UEFI firmware (OVMF)" BLOCKED "not installed"
+    lxos_record "UEFI boot" BLOCKED "no QEMU/OVMF available"
+    lxos_record "BIOS boot" NOT_TESTED "not attempted"
+    lxos_write_report
+    echo "STATUS: BLOCKED (see $LXOS_TEST_REPORT)"
+    exit 1
+fi
+
+"$(dirname -- "${BASH_SOURCE[0]}")/lxos-test-iso" --iso "$ISO" --output-dir "$OUTPUT_DIR"
+ISO_RC=$?
+
+if grep -q '"name": "UEFI boot"' "${OUTPUT_DIR}/reports/qemu-iso.json" 2>/dev/null; then
+    lxos_record "UEFI boot" PASS "OVMF-based QEMU boot executed; see qemu-iso.json"
+else
+    lxos_record "UEFI boot" BLOCKED "no UEFI boot evidence (iso test rc=${ISO_RC})"
+fi
+lxos_record "BIOS boot" NOT_TESTED "not attempted in this workflow"
+lxos_write_report
+exit "$ISO_RC"

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# LX OS live-build execution entry point.
+#
+# Invoke through scripts/build/lxos-build-iso rather than calling directly.
+# live-build requires root privileges; this script never invokes sudo by
+# itself. It refuses to run as root unless LXOS_ALLOW_ROOT=1 is exported
+# explicitly, and it refuses to run as non-root with a clear explanation.
+
+set -euo pipefail
+
+AUTO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+LIVE_BUILD_DIR="$(cd -- "${AUTO_DIR}/.." && pwd)"
+REPO_ROOT="$(cd -- "${AUTO_DIR}/../../.." && pwd)"
+
+# shellcheck source=../../../scripts/build/lxos-common
+source "${REPO_ROOT}/scripts/build/lxos-common"
+
+LOG_FILE="${LXOS_BUILD_LOG:-${LIVE_BUILD_DIR}/build.log}"
+
+if [[ $EUID -eq 0 ]]; then
+    [[ "${LXOS_ALLOW_ROOT:-0}" == "1" ]] || \
+        lxos_die "检测到 root 用户。请改用普通用户 + scripts/build/lxos-build-iso --with-sudo；如确需直接以 root 构建，显式设置 LXOS_ALLOW_ROOT=1"
+else
+    lxos_die "live-build 需要 root 权限。请通过 scripts/build/lxos-build-iso --with-sudo 构建（需用户确认），或在专用构建环境中运行。"
+fi
+
+lxos_require_cmd lb
+
+mkdir -p "$(dirname "$LOG_FILE")"
+
+cleanup_on_interrupt() {
+    printf '\nInterrupted; live-build state left intact for inspection. Run scripts/build/lxos-clean-build to clean.\n' >&2
+    exit 130
+}
+trap cleanup_on_interrupt INT TERM
+
+printf 'Starting live-build at %s\n' "$(lxos_utc_now)" | tee -a "$LOG_FILE"
+
+cd "$LIVE_BUILD_DIR"
+# Pipeline to tee preserves lb's real exit status via PIPESTATUS.
+set -o pipefail
+lb build 2>&1 | tee -a "$LOG_FILE"
+status=${PIPESTATUS[0]}
+
+printf 'live-build finished at %s with exit code %s\n' "$(lxos_utc_now)" "$status" | tee -a "$LOG_FILE"
+exit "$status"

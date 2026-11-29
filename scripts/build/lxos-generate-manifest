@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Generate package manifests from a real dpkg status database.
+
+set -euo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-generate-manifest --dpkg-status PATH [--output-dir DIR]
+
+Reads the dpkg status database from the ACTUAL build chroot and writes
+package-manifest.txt and package-manifest.json. Plan package lists are never
+accepted as an installed-package source.
+EOF
+}
+
+DPKG_STATUS=""
+ROOT="$(lxos_repo_root)"
+OUTPUT_DIR="${ROOT}/build/iso"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dpkg-status) DPKG_STATUS="$2"; shift 2 ;;
+        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) lxos_die "unknown option: $1" ;;
+    esac
+done
+
+[[ -n "$DPKG_STATUS" ]] || { usage >&2; lxos_die "--dpkg-status is required"; }
+[[ -s "$DPKG_STATUS" ]] || lxos_die "real dpkg status database not found: ${DPKG_STATUS}"
+
+python3 "${ROOT}/tools/package_manifest.py" \
+    --root "$ROOT" \
+    --dpkg-status "$DPKG_STATUS" \
+    --output-dir "$OUTPUT_DIR"

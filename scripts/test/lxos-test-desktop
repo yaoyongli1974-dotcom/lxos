@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Desktop verification entry point. Interactive checks require a VNC client
+# and are documented in LXOS-002-QEMU-TEST-GUIDE.md.
+
+set -uo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-test-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-test-desktop [--output-dir DIR]
+
+Checks whether automated screenshot tooling and a booted QEMU session are
+available. Without them all desktop items are reported NOT_TESTED/BLOCKED.
+EOF
+}
+
+ROOT="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || { echo "root not found" >&2; exit 1; }
+OUTPUT_DIR="${ROOT}/build/test"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+LXOS_TEST_REPORT="${OUTPUT_DIR}/reports/desktop.json"
+mkdir -p "${OUTPUT_DIR}/reports"
+
+SCREENSHOT_TOOL="MISSING"
+for tool in import scrot xwd gnome-screenshot; do
+    if command -v "$tool" >/dev/null 2>&1; then SCREENSHOT_TOOL="$tool"; break; fi
+done
+
+ITEMS=("XFCE desktop" "Panel and menu" "Terminal" "File manager" "Browser" "Shutdown" "Reboot")
+if [[ "$SCREENSHOT_TOOL" == "MISSING" ]]; then
+    for item in "${ITEMS[@]}"; do lxos_record "$item" NOT_TESTED "no screenshot tool; manual VNC verification required"; done
+elif [[ ! -f "${OUTPUT_DIR}/reports/qemu-iso.json" ]]; then
+    for item in "${ITEMS[@]}"; do lxos_record "$item" BLOCKED "no booted QEMU session report"; done
+else
+    for item in "${ITEMS[@]}"; do lxos_record "$item" NOT_TESTED "manual VNC verification required"; done
+fi
+lxos_write_report
+echo "STATUS: see $LXOS_TEST_REPORT"

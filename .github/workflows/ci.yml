@@ -72,5 +72,34 @@ jobs:
       - name: Validate package metadata
         run: make package-check
 
+      - name: Live-build configuration check
+        run: make iso-config-check
+
+      - name: Package list checks
+        run: python -m pytest tests/build -q
+
+      - name: Shell syntax checks
+        run: |
+          find scripts config/live-build/auto config/live-build/config/hooks \
+            -type f \( -name 'lxos-*' -o -name 'config' -o -name 'build' -o -name 'clean' -o -name '*.hook.chroot' \) \
+            -exec bash -n {} +
+
+      - name: JSON and YAML syntax checks
+        run: |
+          python -m pip install pyyaml
+          python - <<'PY'
+          import json
+          import pathlib
+          import yaml
+
+          for path in pathlib.Path(".").rglob("*.json"):
+              if any(part.startswith(".") and part not in {".github"} for part in path.parts):
+                  continue
+              json.loads(path.read_text(encoding="utf-8"))
+          for path in pathlib.Path(".github").rglob("*.yml"):
+              yaml.safe_load(path.read_text(encoding="utf-8"))
+          print("JSON/YAML syntax OK")
+          PY
+
       - name: Report
         run: echo "Quality gates completed for Python ${{ matrix.python-version }}"
