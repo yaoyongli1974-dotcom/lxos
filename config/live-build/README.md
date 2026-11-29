@@ -5,7 +5,8 @@
 
 ## 关键文件
 
-- `auto/config`：生成 `lb config` 参数；`--check` 可在无 `lb` 的环境中只校验配置。
+- `auto/config`：生成 `lb config` 参数；`--check` **只做静态检查**，可在无 `lb` 的环境中校验配置，
+  输出 `Static config check: PASS` 与 `live_build_config = NOT VERIFIED`，绝不声称 `lb config` 已执行。
   锁定 Debian 13 `trixie` / `amd64` / `iso-hybrid` / squashfs+zstd / syslinux+grub-efi。
   唯一版本来源是仓库根的 `VERSION`；`--bootappend-live` 使用 `noroot username=lxos`，
   因此 Live 用户**没有免密 sudo**，root 密码被锁定，不生成 SSH host key。
@@ -29,11 +30,16 @@
 ## 常用命令
 
 ```sh
-./auto/config --check          # 只读校验，不需要 lb
+make iso-static-check          # 静态配置检查（不需要 lb，不等同于真实 lb config）
+make iso-config-check          # 真实 lb config 验证；缺 lb 时 BLOCKED（退出码 2）
 make build-env-check           # 只读检查构建依赖
-make iso-config-check          # 等价于上面的 --check
 make iso-build                 # 实际构建（需要 lb/root；缺失时 BLOCKED）
 make iso-clean                 # 安全清理
 ```
+
+两级检查严格分离：`iso-static-check` 只检查文件、参数与清单；`iso-config-check`
+实际执行 `lb config` 并把状态写入 `build/test/reports/live-build-config.json`。
+静态 PASS 不会提升为 `live_build_config = PASS`。真实构建和 ISO 启动是更后续的两层，
+分别由 `iso-build` 与 `iso-test` 记录，互不替代。
 
 实际构建步骤、依赖安装命令与已知阻塞见 `docs/development/LXOS-002-BUILD-GUIDE.md`。

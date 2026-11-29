@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # Shared helpers for LX OS QEMU test scripts. Source-only.
+# Boot status semantics live in tools/boot_status.py; this file only records
+# results and delegates overall/exit-code calculation to the Python model.
 
 LXOS_TEST_RECORDS=()
 LXOS_TEST_ISO=""
 LXOS_TEST_OVMF=""
 LXOS_TEST_KVM=""
+LXOS_TEST_QEMU=""
 LXOS_TEST_REPORT=""
+LXOS_TEST_REQUIRED="qemu_process,uefi_boot,bootloader,kernel_boot,live_system"
+LXOS_TEST_OVERALL="NOT_VERIFIED"
+LXOS_TEST_EXIT_CODE=1
 
 lxos_test_root() {
     local dir="${1:-$PWD}"
@@ -16,13 +22,46 @@ lxos_test_root() {
     return 1
 }
 
+lxos_test_tools() {
+    local root
+    root="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || return 1
+    printf '%s\n' "${root}/tools/boot_status.py"
+}
+
 lxos_test_ovmf_path() {
     local candidate
+    if [[ -n "${LXOS_TEST_OVMF_OVERRIDE:-}" && -f "$LXOS_TEST_OVMF_OVERRIDE" ]]; then
+        printf '%s\n' "$LXOS_TEST_OVMF_OVERRIDE"
+        return 0
+    fi
     for candidate in \
+        /usr/share/OVMF/OVMF_CODE_4M.fd \
         /usr/share/OVMF/OVMF_CODE.fd \
         /usr/share/OVMF/fd/OVMF_CODE.fd \
         /usr/share/OVMF/OVMF.fd \
         /usr/share/qemu/OVMF.fd; do
+        [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+    done
+    return 1
+}
+
+# Debian 13 ships OVMF_CODE_4M.fd as a pflash image (not a -bios image) with
+# a matching OVMF_VARS_4M.fd variable store. Return the matching VARS path.
+lxos_test_ovmf_vars_path() {
+    local code="$1" dir base vars candidate
+    [[ -f "$code" ]] || return 1
+    if [[ -n "${LXOS_TEST_OVMF_VARS_OVERRIDE:-}" && -f "$LXOS_TEST_OVMF_VARS_OVERRIDE" ]]; then
+        printf '%s\n' "$LXOS_TEST_OVMF_VARS_OVERRIDE"
+        return 0
+    fi
+    dir="$(dirname -- "$code")"
+    base="$(basename -- "$code")"
+    vars="${base/_CODE/_VARS}"
+    if [[ -f "${dir}/${vars}" ]]; then
+        printf '%s\n' "${dir}/${vars}"
+        return 0
+    fi
+    for candidate in "${dir}/OVMF_VARS.fd" "${dir}/OVMF_VARS_4M.fd"; do
         [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
     done
     return 1
@@ -33,14 +72,22 @@ lxos_test_preflight() {
     local iso="$1" missing=0
     LXOS_TEST_ISO="$iso"
     [[ -f "$iso" && -s "$iso" ]] || { printf 'MISSING ISO: %s\n' "$iso" >&2; missing=1; }
-    if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+
+    if [[ -n "${LXOS_TEST_QEMU_OVERRIDE:-}" ]]; then
+        LXOS_TEST_QEMU="$LXOS_TEST_QEMU_OVERRIDE"
+        [[ -x "$LXOS_TEST_QEMU" ]] || { printf 'INVALID QEMU: %s\n' "$LXOS_TEST_QEMU" >&2; missing=1; }
+    elif command -v qemu-system-x86_64 >/dev/null 2>&1; then
+        LXOS_TEST_QEMU="$(command -v qemu-system-x86_64)"
+    else
         printf 'MISSING qemu-system-x86_64\n' >&2
         missing=1
     fi
+
     if ! LXOS_TEST_OVMF="$(lxos_test_ovmf_path)"; then
         printf 'MISSING OVMF firmware\n' >&2
         missing=1
     fi
+
     if [[ -r /dev/kvm && -w /dev/kvm ]]; then
         LXOS_TEST_KVM="kvm"
     else
@@ -54,26 +101,46 @@ lxos_record() {
     LXOS_TEST_RECORDS+=("$1|$2|$3")
 }
 
+# Read records with the same names from an existing boot report without
+# inventing success. Missing records are reported as NOT_VERIFIED.
+lxos_mirror_records() {
+    local report="$1"
+    shift
+    python3 - "$report" "$@" <<'PY'
+import json
+import sys
+
+path, *names = sys.argv[1:]
+try:
+    document = json.loads(open(path, encoding="utf-8").read())
+except (OSError, ValueError):
+    document = {}
+checks = {item.get("name"): item for item in document.get("checks", [])}
+for name in names:
+    item = checks.get(name)
+    if item is None:
+        status = "NOT_VERIFIED"
+        detail = f"record {name!r} absent from {path}"
+    else:
+        status = item.get("status", "NOT_VERIFIED")
+        detail = f"mirrored from {path}: {item.get('detail', '')}"
+    print(f"{name}|{status}|{detail}")
+PY
+}
+
 lxos_write_report() {
     local file="${1:-$LXOS_TEST_REPORT}"
+    local tool
+    tool="$(lxos_test_tools)" || return 1
     mkdir -p "$(dirname "$file")"
     if [[ ${#LXOS_TEST_RECORDS[@]} -eq 0 ]]; then
-        printf '{}\n' > "$file"
-        return
+        printf 'no records to write\n' >&2
+        return 1
     fi
-    printf '%s\n' "${LXOS_TEST_RECORDS[@]}" | python3 -c '
-import datetime, json, sys
-records = []
-for line in sys.stdin.read().splitlines():
-    name, status, detail = line.split("|", 2)
-    records.append({"name": name, "status": status, "detail": detail})
-statuses = [r["status"] for r in records]
-overall = "FAIL" if "FAIL" in statuses else ("BLOCKED" if "BLOCKED" in statuses else ("PASS" if "PASS" in statuses and "NOT_TESTED" not in statuses else "PARTIAL"))
-print(json.dumps({
-    "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "checks": records,
-    "overall": overall,
-}, ensure_ascii=False, indent=2))
-' > "$file"
+    printf '%s\n' "${LXOS_TEST_RECORDS[@]}" | python3 "$tool" write \
+        --report "$file" --required "$LXOS_TEST_REQUIRED" >/dev/null || return 1
+    LXOS_TEST_OVERALL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["overall"])' "$file")"
+    LXOS_TEST_EXIT_CODE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["exit_code"])' "$file")"
+    printf 'STATUS: %s\n' "$LXOS_TEST_OVERALL"
     printf 'Report written to %s\n' "$file"
 }

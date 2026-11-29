@@ -28,13 +28,13 @@ cd "$LIVE_BUILD_DIR"
 
 case "$LEVEL" in
     normal)
-        lb clean
+        lb clean noauto
         ;;
     cache)
-        lb clean --cache
+        lb clean noauto --cache
         ;;
     all)
-        lb clean --purge
+        lb clean noauto --purge
         ;;
 esac
 

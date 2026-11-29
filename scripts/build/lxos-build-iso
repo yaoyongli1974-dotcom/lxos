@@ -80,7 +80,9 @@ if [[ $EUID -eq 0 ]]; then
     run env LXOS_ALLOW_ROOT=1 LXOS_BUILD_LOG="$LOG" "${LIVE_DIR}/auto/build"
 elif [[ "$WITH_SUDO" -eq 1 ]]; then
     command -v sudo >/dev/null 2>&1 || lxos_die "sudo 未安装，无法执行 lb build"
-    run sudo -n env LXOS_ALLOW_ROOT=1 LXOS_BUILD_LOG="$LOG" "${LIVE_DIR}/auto/build"
+    # `-S` allows a password to be supplied on stdin (for local authorized
+    # builds) while still working non-interactively with NOPASSWD runners.
+    run sudo -S -p '' env LXOS_ALLOW_ROOT=1 LXOS_BUILD_LOG="$LOG" "${LIVE_DIR}/auto/build"
 else
     lxos_die "live-build 需要 root：请以普通用户加 --with-sudo 运行，或在专用环境显式设置 LXOS_ALLOW_ROOT=1"
 fi
@@ -114,7 +116,48 @@ for candidate in \
     fi
 done
 [[ -n "$DPKG_STATUS" ]] || lxos_die "找不到真实构建 chroot 的 dpkg status；拒绝生成伪造的软件包清单"
-run "${ROOT}/scripts/build/lxos-generate-manifest" --dpkg-status "$DPKG_STATUS" --output-dir "$OUTPUT_DIR"
+
+CHROOT_ROOT="${DPKG_STATUS%/var/lib/dpkg/status}"
+declare -a PROVENANCE_ARGS=()
+PROVENANCE_DIR="${OUTPUT_DIR}/provenance"
+if [[ -d "${CHROOT_ROOT}/etc/apt" ]]; then
+    PROVENANCE_ARGS+=(--apt-sources-dir "${CHROOT_ROOT}/etc/apt")
+fi
+
+# live-build leaves APT logs owned by root. Copy unreadable evidence into the
+# project build directory (never into /etc) so the manifest can use real APT
+# download records instead of silently reporting every package as unknown.
+readable_evidence() {
+    local src="$1" dest
+    [[ -s "$src" ]] || return 1
+    if [[ -r "$src" ]]; then
+        printf '%s\n' "$src"
+        return 0
+    fi
+    mkdir -p "$PROVENANCE_DIR"
+    dest="${PROVENANCE_DIR}/$(basename -- "$src")"
+    log "Copying root-owned APT evidence ${src} -> ${dest}"
+    if ! sudo -S -p '' cp -- "$src" "$dest" >>"$LOG" 2>&1; then
+        log "FAILED (exit $?): copy ${src}"
+        return 1
+    fi
+    chmod 0644 "$dest"
+    printf '%s\n' "$dest"
+}
+for logfile in \
+    "${CHROOT_ROOT}/var/log/apt/term.log" \
+    "${CHROOT_ROOT}/var/log/apt/history.log"; do
+    evidence_path="$(readable_evidence "$logfile")" || continue
+    case "$logfile" in
+        */term.log) PROVENANCE_ARGS+=(--apt-log "$evidence_path") ;;
+        */history.log) PROVENANCE_ARGS+=(--apt-history "$evidence_path") ;;
+    esac
+done
+if [[ ${#PROVENANCE_ARGS[@]} -eq 0 ]]; then
+    log "WARNING: no APT provenance evidence in chroot; all sources will be 'unknown'"
+fi
+run "${ROOT}/scripts/build/lxos-generate-manifest" \
+    --dpkg-status "$DPKG_STATUS" --output-dir "$OUTPUT_DIR" "${PROVENANCE_ARGS[@]}"
 
 run "${ROOT}/scripts/build/lxos-validate-iso" --iso "$FINAL_ISO" --output-dir "$OUTPUT_DIR" --expected-version "$VERSION"
 

@@ -47,6 +47,27 @@ dist/
 /config/live-build/config/includes.chroot/etc/lxos/lxos-version
 /config/live-build/config/includes.chroot/etc/lxos/lxos-commit
 
+# Live Build working/generated artifacts (never commit these)
+/config/live-build/.build/
+/config/live-build/binary/
+/config/live-build/cache/
+/config/live-build/chroot/
+/config/live-build/chroot.*
+/config/live-build/binary.modified_timestamps
+/config/live-build/lxos-amd64.*
+/config/live-build/config/binary
+/config/live-build/config/bootstrap
+/config/live-build/config/chroot
+/config/live-build/config/common
+/config/live-build/config/source
+/config/live-build/config/package-lists/live.list.chroot
+/config/live-build/config/hooks/live/
+/config/live-build/config/hooks/normal/[0-9][0-9][0-9][0-9]-*
+!/config/live-build/config/hooks/normal/0010-lxos-identity.hook.chroot
+!/config/live-build/config/hooks/normal/0020-lxos-locale-timezone.hook.chroot
+!/config/live-build/config/hooks/normal/0030-lxos-security.hook.chroot
+!/config/live-build/config/hooks/normal/0400-lxos-grub-serial.hook.binary
+
 # ---------------------------------------------------------------------------
 # Editors / IDEs
 # ---------------------------------------------------------------------------

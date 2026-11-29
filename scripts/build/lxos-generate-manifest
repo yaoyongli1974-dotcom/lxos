@@ -8,21 +8,30 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
 usage() {
     cat <<'EOF'
 Usage: lxos-generate-manifest --dpkg-status PATH [--output-dir DIR]
+       [--apt-sources-dir DIR] [--apt-log FILE] [--apt-history FILE]
 
 Reads the dpkg status database from the ACTUAL build chroot and writes
 package-manifest.txt and package-manifest.json. Plan package lists are never
 accepted as an installed-package source.
+
+Source provenance is recorded only when explicit APT evidence is supplied.
+Without download logs, every package is marked "unknown" rather than being
+claimed as Debian official. The APT options are repeatable.
 EOF
 }
 
 DPKG_STATUS=""
 ROOT="$(lxos_repo_root)"
 OUTPUT_DIR="${ROOT}/build/iso"
+declare -a PROVENANCE_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dpkg-status) DPKG_STATUS="$2"; shift 2 ;;
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --apt-sources-dir) PROVENANCE_ARGS+=(--apt-sources-dir "$2"); shift 2 ;;
+        --apt-log) PROVENANCE_ARGS+=(--apt-log "$2"); shift 2 ;;
+        --apt-history) PROVENANCE_ARGS+=(--apt-history "$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) lxos_die "unknown option: $1" ;;
     esac
@@ -34,4 +43,5 @@ done
 python3 "${ROOT}/tools/package_manifest.py" \
     --root "$ROOT" \
     --dpkg-status "$DPKG_STATUS" \
-    --output-dir "$OUTPUT_DIR"
+    --output-dir "$OUTPUT_DIR" \
+    "${PROVENANCE_ARGS[@]}"

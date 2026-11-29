@@ -43,7 +43,8 @@ COMMIT="$(lxos_git_commit "$ROOT")"
 [[ -n "$BUILD_ID" ]] || BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-${COMMIT:0:8}"
 if [[ -z "$LB_VERSION" ]]; then
     command -v lb >/dev/null 2>&1 || lxos_die "live-build not installed; cannot record real version"
-    LB_VERSION="$(lb version 2>&1 | head -n 1)"
+    LB_VERSION="$(dpkg-query -W -f='${Version}' live-build 2>/dev/null || lb --version 2>&1 | head -n 1)"
+    [[ -n "$LB_VERSION" ]] || lxos_die "无法获取 live-build 版本"
 fi
 
 declare -a ARGS=(

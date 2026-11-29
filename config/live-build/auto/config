@@ -6,8 +6,10 @@
 # version uses --apt apt|apt-get|aptitude plus --apt-secure true|false, NOT
 # the obsolete "--apt secure" form.
 #
-# Use "--check" to validate configuration and package lists without requiring
-# live-build to be installed. This is what CI and unit tests call.
+# Use "--check" to validate configuration and package lists WITHOUT running
+# live-build. This is the static check only; it never proves that `lb config`
+# accepts the configuration. Use scripts/build/lxos-check-live-build-config
+# for the real Live Build configuration check (BLOCKED when lb is missing).
 
 set -euo pipefail
 
@@ -45,7 +47,7 @@ ISO_APPLICATION="LX OS ${VERSION}"
 ISO_PUBLISHER="LX OS Project"
 ISO_PREPARER="LX OS Build System"
 
-LIVE_BOOT_APPEND="boot=live components noroot username=lxos user-default-groups=audio,cdrom,dip,floppy,netdev,plugdev,users,video locales=zh_CN.UTF-8 keyboard-layouts=us"
+LIVE_BOOT_APPEND="boot=live console=ttyS0 components noroot username=lxos user-default-groups=audio,cdrom,dip,floppy,netdev,plugdev,users,video locales=zh_CN.UTF-8 keyboard-layouts=us"
 
 validate_config() {
     [[ "$VERSION" == "0.2.0-dev" ]] || lxos_die "VERSION 与目标版本不一致: ${VERSION}"
@@ -87,6 +89,7 @@ validate_config() {
 print_config_summary() {
     cat <<EOF
 LX OS Live Build configuration
+  Check level:       static (no lb config executed)
   Version:           ${VERSION}
   Git commit:        ${COMMIT}
   Distribution:      ${DISTRIBUTION} (Debian ${LXOS_DEBIAN_RELEASE})
@@ -109,6 +112,9 @@ EOF
 if [[ "${1:-}" == "--check" ]]; then
     validate_config
     print_config_summary
+    printf 'Static config check: PASS\n'
+    printf 'live_build_config = NOT VERIFIED (lb config was not executed)\n'
+    # Compatibility alias for callers of the pre-LXOS-003 interface.
     printf 'Config check: PASS\n'
     exit 0
 fi
@@ -170,8 +176,11 @@ fi
 print_config_summary
 printf '\nRunning: lb config\n'
 cd "$LIVE_BUILD_DIR"
-lb config "${LB_ARGS[@]}"
+# `noauto` is required: without it, lb config re-executes auto/config and
+# recurses indefinitely. The auto script owns the configuration arguments.
+lb config noauto "${LB_ARGS[@]}"
 
 # Post-condition: lb config must have produced a usable configuration tree.
 [[ -d "${LIVE_BUILD_DIR}/config" ]] || lxos_die "lb config 未生成 config/ 目录"
 printf 'lb config: OK\n'
+printf 'live_build_config = PASS\n'

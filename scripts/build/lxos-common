@@ -64,6 +64,24 @@ lxos_require_cmd() {
     done
 }
 
+# Debian installs several build tools in /usr/sbin, which is not on the
+# default PATH of an unprivileged user. Search both normal PATH and sbin
+# directories without requiring root privileges.
+lxos_find_cmd() {
+    local cmd="$1" dir found
+    if found="$(command -v "$cmd" 2>/dev/null)" && [[ -n "$found" ]]; then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    for dir in /usr/local/sbin /usr/sbin /sbin; do
+        if [[ -x "${dir}/${cmd}" ]]; then
+            printf '%s\n' "${dir}/${cmd}"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Restrict mirror overrides to official Debian hosts. This is a deliberate
 # security control: no third-party repository may become a base system source.
 lxos_validate_debian_mirror() {

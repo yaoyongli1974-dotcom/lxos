@@ -1,8 +1,11 @@
 # LXOS-002 验收报告（0.2.0-dev）
 
 报告日期：2026-11-29（UTC）
-仓库：`/home/yao/lxos`，分支 `main`，HEAD `1ebc8ef841062543b0497ff9d3978dbb1f0f0f9d`
-（审计时工作树干净；本轮改动尚未提交）。
+仓库：`/home/yao/lxos`，分支 `main`。
+审计时 HEAD 为 `1ebc8ef841062543b0497ff9d3978dbb1f0f0f9d`（工作树干净）；
+LXOS-002 整改已提交为 `5a2b1c7bd670c4ed586ef07de12ab332a4bc0218` 并推送到 `origin/main`。
+该提交同时是 LXOS-003 的审计基线；LXOS-003 的进一步整改见
+[专项验收目录](LXOS-003/00-LXOS-003-MASTER-ACCEPTANCE.md)。
 
 ## 1. 结论摘要
 
@@ -12,12 +15,14 @@
 | 不修改宿主机（无 apt install / 无 /etc、DNS、GRUB、内核、systemd 改动） | PASS |
 | Live Build 配置、脚本、测试与文档实现 | PASS |
 | Python 质量门禁（lint/format/mypy/测试/项目与文档检查/包构建） | PASS |
-| 真实 ISO 构建 | **BLOCKED** |
-| QEMU / UEFI 启动、桌面与中文运行时验证 | **BLOCKED / NOT_TESTED** |
-| 最终完成条件（实际可启动 ISO + 真实测试 + 完整验收报告） | **未满足** |
+| 真实 ISO 构建 | **PASS（LXOS-003 阶段补测）** |
+| QEMU / UEFI 启动 | **PASS（LXOS-003 阶段补测，五阶段）** |
+| 桌面与中文运行时验证 | **NOT_TESTED（需交互式会话证据）** |
+| 最终完成条件（实际可启动 ISO + 真实测试 + 完整验收报告） | **技术验收满足；发布前仍需交互式取证与 Actions 实跑** |
 
-**没有生成任何 ISO 文件。** 本报告中不提供 ISO 文件名、大小或 SHA256，因为这些产物不存在；
-禁止把 BLOCKED 记为 PASS。
+LXOS-002 执行期未生成 ISO（见下文历史记录）；在 LXOS-003 后续阶段，用户明确授权安装缺失
+组件，真实 ISO 已构建并通过结构验证与 QEMU/UEFI 五阶段启动验证。最终 ISO 文件名、大小与
+SHA256 见第 6 节及 [LXOS-003 主验收报告](LXOS-003/00-LXOS-003-MASTER-ACCEPTANCE.md)。
 
 ## 2. 环境事实（只读检查）
 
@@ -42,7 +47,7 @@
 | G ISO UEFI+BIOS | syslinux + grub-efi、iso-hybrid、zstd squashfs | PASS（配置层） |
 | H 构建脚本 | 六个 `scripts/build/lxos-*` 脚本 | PASS |
 | I 元数据 | `build-info.json`、txt/json 软件包清单（真实 dpkg status） | PASS（脚本/单元验证） |
-| J 结构校验 | `iso_check.py` + `validation-report.json`，运行时项 NOT_TESTED | PASS（合成 ISO 单测） |
+| J 结构校验 | `iso_check.py` + `validation-report.json`，运行时项 NOT_TESTED | PASS（当时的合成 ISO 单测；LXOS-003 已改为 xorriso 真实结构检查，旧字节标记测试不再作为文件存在证据） |
 | K QEMU 测试 | 五个测试脚本，缺工具返回 BLOCKED 且退出非零 | PASS（脚本实现）/ BLOCKED（运行） |
 | L Python 工具 | `iso_check.py`、`build_info.py`、`package_manifest.py`、`lxos_meta.py` | PASS |
 | M 单元测试 | 六个 `tests/build/` 文件 + 一个集成测试 | PASS |
@@ -62,7 +67,9 @@
 - `.venv/bin/python -m pytest`：**48 passed, 2 skipped**（集成测试因 `lb` 缺失而显式跳过，记为 SKIPPED 而非 PASS）。
 - `make PYTHON=.venv/bin/python check`：**PASS**（lint / ruff format --check / mypy / 测试 /
   project-check / doc-check / Python 包构建 / package-check 全部通过）。
-- `make iso-config-check`：PASS；`make build-env-check`：FAIL（缺工具，预期）。
+- `make iso-config-check`：PASS（当时的静态检查；LXOS-003 已将静态检查改名为
+  `make iso-static-check`，`make iso-config-check` 现在执行真实 `lb config`，无 `lb` 时为 BLOCKED）；
+  `make build-env-check`：FAIL（缺工具，预期）。
 
 **注意**：以上均为静态/单元/合成 ISO 验证。它们不能替代真实 ISO 构建与启动。
 
@@ -90,18 +97,18 @@ make iso-test
 `make iso-validate` 为 PASS 且 `make iso-test` 真实启动到 XFCE 后，才能把 Q/R 改为 PASS，
 并在第 6 节填入真实 ISO 文件名、大小与 SHA256。
 
-## 6. 复验结果记录（待依赖安装后填写）
+## 6. 真实复验结果记录（LXOS-003 阶段补充）
 
 | 项目 | 结果 |
 | --- | --- |
-| ISO 文件名 | 未生成 |
-| ISO 大小 | 未生成 |
-| SHA256 | 未生成 |
-| Debian 基础 / 内核版本 | 未从镜像验证 |
-| XFCE 版本 | 未从镜像验证 |
-| 中文显示 / Fcitx5 输入 | NOT_TESTED |
-| 网络 / 浏览器 | NOT_TESTED |
-| QEMU/UEFI 启动 | BLOCKED |
+| ISO 文件名 | `build/iso/lxos-0.2.0-dev-amd64.iso` |
+| ISO 大小 | 1137246208 字节 |
+| SHA256 | `f8e9754d11c5bf4b6cf6c896f3c588c7d2162e78cc37021e07366c8d9ecd1752` |
+| Debian 基础 / 内核版本 | Debian 13 Trixie / `6.12.118+deb13-amd64`（串口日志） |
+| XFCE 版本 | 包清单已安装；交互式会话版本显示 NOT_TESTED |
+| 中文显示 / Fcitx5 输入 | 包与 locale 已在镜像中；运行时 NOT_TESTED |
+| 网络 / 浏览器 | systemd 日志显示 NetworkManager 启动；连通性 NOT_TESTED |
+| QEMU/UEFI 启动 | PASS：`build/iso/canonical-qemu/reports/qemu-iso.json`，五阶段全 PASS |
 
 ## 7. 风险与注意事项
 

@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Separate the static configuration check from the real `lb config` check.
+# Never installs packages and never changes host configuration.
+
+set -uo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
+
+usage() {
+    cat <<'EOF'
+Usage: lxos-check-live-build-config [--report-dir DIR] [--help]
+
+Runs two independent checks:
+
+  1. static_config_check     config/live-build/auto/config --check (no lb needed)
+  2. live_build_config_check real `lb config` through auto/config
+
+Exit codes: 0 both PASS; 1 a check FAILED; 2 lb missing (BLOCKED);
+4 invalid arguments. A static PASS is never reported as a real Live Build PASS.
+
+Output: <report-dir>/live-build-config.json plus both raw logs.
+Default report dir: build/test/reports
+EOF
+}
+
+ROOT="$(lxos_repo_root)" || lxos_die "cannot locate repository root"
+LIVE_DIR="${ROOT}/config/live-build"
+REPORT_DIR="${ROOT}/build/test/reports"
+REPORT_DIR_ARG=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --report-dir)
+            [[ $# -ge 2 ]] || { usage >&2; exit 4; }
+            REPORT_DIR_ARG="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 4 ;;
+    esac
+done
+
+if [[ -n "$REPORT_DIR_ARG" ]]; then
+    REPORT_DIR="$REPORT_DIR_ARG"
+fi
+case "$REPORT_DIR" in
+    /*) ;;
+    *) REPORT_DIR="${ROOT}/${REPORT_DIR}" ;;
+esac
+
+mkdir -p "$REPORT_DIR"
+STATIC_LOG="${REPORT_DIR}/live-build-static-check.log"
+LB_LOG="${REPORT_DIR}/live-build-config.log"
+REPORT="${REPORT_DIR}/live-build-config.json"
+
+STATIC_STATUS="NOT VERIFIED"
+LB_STATUS="NOT VERIFIED"
+LB_VERSION="not installed"
+OVERALL="NOT VERIFIED"
+EXIT_CODE=1
+
+write_report() {
+    cat > "$REPORT" <<EOF
+{
+  "static_config_check": "${STATIC_STATUS}",
+  "live_build_config_check": "${LB_STATUS}",
+  "live_build_execution": "NOT VERIFIED",
+  "iso_artifact_validation": "NOT VERIFIED",
+  "overall": "${OVERALL}",
+  "exit_code": ${EXIT_CODE},
+  "lb_version": "${LB_VERSION}",
+  "evidence_method": "static file inspection; real lb config execution",
+  "logs": {
+    "static": "${STATIC_LOG}",
+    "live_build_config": "${LB_LOG}"
+  },
+  "timestamp_utc": "$(lxos_utc_now)"
+}
+EOF
+}
+
+finish() {
+    write_report
+    exit "$1"
+}
+
+printf '== Static live-build configuration check ==\n'
+if "${LIVE_DIR}/auto/config" --check > "$STATIC_LOG" 2>&1; then
+    STATIC_STATUS="PASS"
+    printf 'static_config_check: PASS (log: %s)\n' "$STATIC_LOG"
+else
+    STATIC_STATUS="FAIL"
+    printf 'static_config_check: FAIL (log: %s)\n' "$STATIC_LOG" >&2
+    cat "$STATIC_LOG" >&2
+    OVERALL="FAIL"
+    EXIT_CODE=1
+    finish 1
+fi
+
+# LXOS_TEST_FORCE_LB_MISSING is a test-only hook: it lets unit tests exercise
+# the BLOCKED path even on a machine where live-build is installed.
+LB_PRESENT=1
+command -v lb >/dev/null 2>&1 || LB_PRESENT=0
+[[ "${LXOS_TEST_FORCE_LB_MISSING:-0}" != "1" ]] || LB_PRESENT=0
+if [[ "$LB_PRESENT" -eq 0 ]]; then
+    LB_STATUS="BLOCKED"
+    OVERALL="BLOCKED"
+    EXIT_CODE=2
+    printf 'live_build_config_check: BLOCKED (lb not installed; static PASS is not a real config check)\n' > "$LB_LOG"
+    printf 'live_build_config_check: BLOCKED (lb not installed; static PASS is not a real config check)\n' >&2
+    finish 2
+fi
+
+LB_VERSION="$(lb --version 2>&1 | head -n 1)"
+[[ -n "$LB_VERSION" ]] || LB_VERSION="$(dpkg-query -W -f='${Version}' live-build 2>/dev/null || printf unknown)"
+printf '== Real lb config check (%s) ==\n' "$LB_VERSION"
+if "${LIVE_DIR}/auto/config" > "$LB_LOG" 2>&1 \
+    && grep -q '^live_build_config = PASS$' "$LB_LOG" \
+    && [[ -d "${LIVE_DIR}/config" ]]; then
+    LB_STATUS="PASS"
+    OVERALL="PASS"
+    EXIT_CODE=0
+    printf 'live_build_config_check: PASS (log: %s)\n' "$LB_LOG"
+else
+    LB_STATUS="FAIL"
+    OVERALL="FAIL"
+    EXIT_CODE=1
+    printf 'live_build_config_check: FAIL (log: %s)\n' "$LB_LOG" >&2
+    cat "$LB_LOG" >&2
+fi
+finish "$EXIT_CODE"

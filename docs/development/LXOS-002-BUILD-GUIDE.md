@@ -37,9 +37,17 @@ qemu-system-x86_64 --version
 ## 3. 只读预检（无需 root）
 
 ```sh
-make iso-config-check      # 校验配置，不需要 lb
+make iso-static-check      # 静态配置检查，不需要 lb；绝不表示 lb config 已执行
+make iso-config-check      # 真实 lb config 验证；缺 lb 时 BLOCKED（退出码 2）
 make build-env-check       # 检查 lb/磁盘/内存/网络；缺依赖时 FAIL 并列出原因
 ```
+
+两级检查严格分离：`iso-static-check` 只验证文件、参数与清单，输出
+`Static config check: PASS` 与 `live_build_config = NOT VERIFIED`；
+`iso-config-check` 通过 `scripts/build/lxos-check-live-build-config` 实际调用
+`lb config`，把 `static_config_check`、`live_build_config_check`、日志路径和
+`live_build_execution = NOT VERIFIED` 写入
+`build/test/reports/live-build-config.json`。静态 PASS 不会报告为真实 Live Build 配置成功。
 
 `lxos-check-build-env` 是只读的：不安装、不更改任何系统状态。当前机器输出为
 `Status: FAIL`，原因是缺少 `lb`、`debootstrap`、`xorriso`、`mksquashfs`。

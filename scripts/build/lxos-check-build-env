@@ -20,13 +20,13 @@ fi
 ROOT="$(lxos_repo_root)" || lxos_die "cannot locate repository root"
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
-PYTHON="$(command -v python3 || printf 'MISSING')"
-GIT="$(command -v git || printf 'MISSING')"
-LB="$(command -v lb || printf 'MISSING')"
-DEBOOTSTRAP="$(command -v debootstrap || printf 'MISSING')"
-XORRISO="$(command -v xorriso || printf 'MISSING')"
-MKSQUASHFS="$(command -v mksquashfs || printf 'MISSING')"
-QEMU="$(command -v qemu-system-x86_64 || printf 'MISSING')"
+PYTHON="$(lxos_find_cmd python3 || printf 'MISSING')"
+GIT="$(lxos_find_cmd git || printf 'MISSING')"
+LB="$(lxos_find_cmd lb || printf 'MISSING')"
+DEBOOTSTRAP="$(lxos_find_cmd debootstrap || printf 'MISSING')"
+XORRISO="$(lxos_find_cmd xorriso || printf 'MISSING')"
+MKSQUASHFS="$(lxos_find_cmd mksquashfs || printf 'MISSING')"
+QEMU="$(lxos_find_cmd qemu-system-x86_64 || printf 'MISSING')"
 if [[ -d /usr/share/OVMF && -n "$(ls -A /usr/share/OVMF 2>/dev/null)" ]]; then
     OVMF="present"
 else
@@ -42,7 +42,10 @@ fi
 
 LB_VERSION="not installed"
 if [[ "$LB" != "MISSING" ]]; then
-    LB_VERSION="$(lb version 2>&1 | head -n 1)"
+    # live-build 1:20250505+deb13u1 has no `lb version` subcommand; use the
+    # package metadata (or `lb --version`) instead of recording an error line.
+    LB_VERSION="$(dpkg-query -W -f='${Version}' live-build 2>/dev/null || lb --version 2>&1 | head -n 1)"
+    [[ -n "$LB_VERSION" ]] || LB_VERSION="unknown"
 fi
 
 DISK_AVAIL="$(df -B1 "$ROOT" 2>/dev/null | tail -n 1 | awk '{print $4}')"

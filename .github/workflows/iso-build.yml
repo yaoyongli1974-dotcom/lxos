@@ -1,8 +1,9 @@
 name: ISO Build
 
 # Manual-only: this workflow never publishes a release, tag, commit or push.
-# It builds in a disposable GitHub runner, validates the artifact, and uploads
-# build outputs as workflow artifacts for inspection.
+# Every stage writes explicit evidence; a successful job without evidence is
+# reported as NOT VERIFIED, never as PASS. Build artifacts are uploaded only
+# after the ISO has been structurally validated.
 on:
   workflow_dispatch:
     inputs:
@@ -23,8 +24,80 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  static-check:
+    name: Static checks and workflow evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Python tooling
+        run: python -m pip install -e ".[dev]" pyyaml
+
+      - name: Validate workflow YAML (YAML_VALID)
+        run: |
+          set +e
+          python - <<'PY'
+          from pathlib import Path
+
+          import yaml
+
+          files = sorted(Path(".github/workflows").glob("*.yml"))
+          if not files:
+              raise SystemExit("no workflow files found")
+          for path in files:
+              document = yaml.safe_load(path.read_text(encoding="utf-8"))
+              if not isinstance(document, dict) or "jobs" not in document:
+                  raise SystemExit(f"invalid workflow: {path}")
+              print(f"YAML_VALID {path}")
+          PY
+          rc=$?
+          status=PASS
+          if [ "$rc" -ne 0 ]; then status=FAIL; fi
+          python tools/ci_stage_status.py stage \
+            --stage YAML_VALID --status "$status" \
+            --method "yaml.safe_load on every .github/workflows/*.yml" \
+            --output build/test/reports/stage-YAML_VALID.json \
+            --evidence .github/workflows/iso-build.yml .github/workflows/ci.yml \
+            --details "Parsed all workflow YAML files; rc=${rc}" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
+
+      - name: Static configuration check (no build)
+        run: |
+          set +e
+          make iso-static-check 2>&1 | tee build/test/reports/ci-static-config.log
+          rc=${PIPESTATUS[0]}
+          status=PASS
+          if [ "$rc" -ne 0 ]; then status=FAIL; fi
+          python tools/ci_stage_status.py stage \
+            --stage static_config_check --status "$status" \
+            --method "config/live-build/auto/config --check (no lb config executed)" \
+            --output build/test/reports/stage-static_config_check.json \
+            --evidence build/test/reports/ci-static-config.log \
+            --details "Static check only; it does not prove real live-build configuration" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
+
+      - name: Upload static stage evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: lxos-stage-static-${{ github.run_id }}
+          path: build/test/reports/stage-*.json
+          if-no-files-found: error
+
   build-iso:
-    name: Build and validate Debian 13 live ISO
+    name: Build, validate and boot-test Debian 13 live ISO
+    needs: static-check
     runs-on: ubuntu-24.04
     timeout-minutes: 120
 
@@ -39,40 +112,246 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - name: Install build dependencies (disposable runner only)
+      - name: Resolve artifact metadata
+        id: meta
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            live-build debootstrap xorriso squashfs-tools qemu-system-x86 ovmf
-          sudo rm -rf /var/lib/apt/lists/*
+          echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+          echo "commit=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y%m%dT%H%M%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Download static stage evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: lxos-stage-static-${{ github.run_id }}
+          path: build/test/reports
 
       - name: Python tooling
         run: python -m pip install -e ".[dev]"
 
-      - name: Configuration check
-        run: make iso-config-check
+      - name: Install build dependencies and verify environment
+        run: |
+          mkdir -p build/test/reports
+          set +e
+          (
+            set -e
+            echo "== resources before build =="
+            df -B1 .
+            free -b
+            echo "== apt install (disposable runner only) =="
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              live-build debootstrap xorriso squashfs-tools qemu-system-x86 ovmf
+            echo "== tool versions =="
+            lb version
+            debootstrap --version | head -n 1
+            xorriso --version | head -n 1
+            mksquashfs -version | head -n 1
+            unsquashfs -version | head -n 1
+            qemu-system-x86_64 --version | head -n 1
+            echo "== project environment check =="
+            make build-env-check
+          ) 2>&1 | tee build/test/reports/build-environment.log
+          rc=${PIPESTATUS[0]}
+          status=FAIL
+          case "$rc" in
+            0) status=PASS ;;
+            2) status=BLOCKED ;;
+            3) status=TIMEOUT ;;
+          esac
+          python tools/ci_stage_status.py stage \
+            --stage build_environment --status "$status" \
+            --method "apt install on disposable runner + make build-env-check" \
+            --output build/test/reports/stage-build_environment.json \
+            --evidence build/test/reports/build-environment.log \
+            --details "Disk, memory, tool versions and env check are in the evidence log; rc=${rc}" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
 
-      - name: Build environment check
-        run: make build-env-check
+      - name: Real live-build configuration check
+        id: live-config
+        run: |
+          set +e
+          make iso-config-check 2>&1 | tee build/test/reports/ci-live-build-config.log
+          rc=${PIPESTATUS[0]}
+          status=FAIL
+          case "$rc" in
+            0) status=PASS ;;
+            2) status=BLOCKED ;;
+            3) status=TIMEOUT ;;
+          esac
+          python tools/ci_stage_status.py stage \
+            --stage live_build_config_check --status "$status" \
+            --method "config/live-build/auto/config real mode via make iso-config-check" \
+            --output build/test/reports/stage-live_build_config_check.json \
+            --evidence build/test/reports/live-build-config.json \
+            build/test/reports/ci-live-build-config.log \
+            --details "Real lb config execution; static PASS does not imply this PASS; rc=${rc}" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
 
       - name: Build ISO
+        id: iso-build
         run: |
+          set +e
           args="--with-sudo"
           if [ "${{ inputs.no-cache }}" = "true" ]; then args="$args --no-cache"; fi
           if [ "${{ inputs.force }}" = "true" ]; then args="$args --force"; fi
-          make iso-build ISO_BUILD_ARGS="$args"
+          make iso-build ISO_BUILD_ARGS="$args" 2>&1 | tee build/test/reports/iso-build.log
+          rc=${PIPESTATUS[0]}
+          status=FAIL
+          case "$rc" in
+            0) status=PASS ;;
+            2) status=BLOCKED ;;
+            3) status=TIMEOUT ;;
+          esac
+          python tools/ci_stage_status.py stage \
+            --stage live_build_execution --status "$status" \
+            --method "make iso-build (real lb build, no simulated ISO)" \
+            --output build/test/reports/stage-live_build_execution.json \
+            --evidence build/test/reports/iso-build.log build/iso/build.log \
+            --details "ISO build execution rc=${rc}; artifact presence checked in later stage" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
 
-      - name: Validate ISO and metadata
-        run: make iso-validate
+      - name: Validate ISO structure
+        id: iso-validation
+        run: |
+          set +e
+          make iso-validate 2>&1 | tee build/test/reports/iso-validation.log
+          rc=${PIPESTATUS[0]}
+          status=FAIL
+          case "$rc" in
+            0) status=PASS ;;
+            2) status=BLOCKED ;;
+            3) status=TIMEOUT ;;
+          esac
+          python tools/ci_stage_status.py stage \
+            --stage iso_artifact_validation --status "$status" \
+            --method "xorriso ISO9660 file listing + separate kernel/initrd/squashfs checks" \
+            --output build/test/reports/stage-iso_artifact_validation.json \
+            --evidence build/iso/validation-report.json build/test/reports/iso-validation.log \
+            --details "Structural validation only; it does not prove the system boots; rc=${rc}" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
 
       - name: QEMU/UEFI boot test
-        run: make iso-test
+        id: qemu-test
+        run: |
+          set +e
+          make iso-test 2>&1 | tee build/test/reports/qemu-test.log
+          rc=${PIPESTATUS[0]}
+          status=$(python - <<'PY'
+          import json
+          from pathlib import Path
 
-      - name: Upload build outputs
+          path = Path("build/test/reports/qemu-iso.json")
+          if not path.is_file():
+              print("FAIL")
+          else:
+              try:
+                  print(json.loads(path.read_text(encoding="utf-8")).get("overall", "FAIL"))
+              except (OSError, ValueError):
+                  print("FAIL")
+          PY
+          )
+          live_status=$(python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("build/test/reports/qemu-iso.json")
+          if not path.is_file():
+              print("NOT_VERIFIED")
+          else:
+              try:
+                  document = json.loads(path.read_text(encoding="utf-8"))
+                  checks = document.get("checks", [])
+                  status = next(
+                      (c.get("status", "NOT_VERIFIED") for c in checks if c.get("name") == "live_system"),
+                      "NOT_VERIFIED",
+                  )
+                  print(status)
+              except (OSError, ValueError, TypeError):
+                  print("NOT_VERIFIED")
+          PY
+          )
+          python tools/ci_stage_status.py stage \
+            --stage qemu_uefi_boot_test --status "$status" \
+            --method "boot-stage evidence from qemu-iso.json (process != firmware != kernel != live)" \
+            --output build/test/reports/stage-qemu_uefi_boot_test.json \
+            --evidence build/test/reports/qemu-iso.json build/test/reports/qemu-test.log \
+            --details "QEMU test rc=${rc}; stage statuses are read from the report, not from process existence" \
+            --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py stage \
+            --stage live_system_boot_test --status "$live_status" \
+            --method "live_system record in qemu-iso.json" \
+            --output build/test/reports/stage-live_system_boot_test.json \
+            --evidence build/test/reports/qemu-iso.json \
+            --details "Live system status is independent of kernel boot" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
+
+      - name: Verify artifact integrity
+        id: artifact-integrity
+        run: |
+          set +e
+          iso_file=$(find build/iso -maxdepth 1 -type f -name '*.iso' -print -quit)
+          missing=""
+          if [ -z "$iso_file" ] || [ ! -s "$iso_file" ]; then missing="$missing ISO"; fi
+          if [ -z "$iso_file" ] || [ ! -s "${iso_file}.sha256" ]; then missing="$missing SHA256"; fi
+          for required in build-info.json package-manifest.json package-manifest.txt validation-report.json; do
+            if [ ! -s "build/iso/$required" ]; then missing="$missing $required"; fi
+          done
+          if [ -n "$iso_file" ] && [ -s "${iso_file}.sha256" ]; then
+            (cd build/iso && sha256sum -c "$(basename "$iso_file").sha256") \
+              >> build/test/reports/artifact-integrity.log 2>&1
+            rc=$?
+          else
+            rc=1
+          fi
+          status=PASS
+          if [ "$rc" -ne 0 ] || [ -n "$missing" ]; then status=FAIL; fi
+          python tools/ci_stage_status.py stage \
+            --stage artifact_integrity --status "$status" \
+            --method "sha256sum -c plus required metadata files" \
+            --output build/test/reports/stage-artifact_integrity.json \
+            --evidence build/test/reports/artifact-integrity.log \
+            build/iso/build-info.json build/iso/package-manifest.json \
+            --details "Missing:${missing:- none}; rc=${rc}" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
+
+      - name: Acceptance summary
+        if: always()
+        run: |
+          python tools/ci_stage_status.py summary \
+            --search-dir build/test/reports \
+            --output build/test/reports/ci-acceptance-summary.json \
+            --markdown "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload validated build artifacts
+        if: ${{ steps.iso-validation.outcome == 'success' && steps.artifact-integrity.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: lxos-iso-${{ github.run_id }}
+          name: lxos-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-${{ github.run_id }}
           path: |
-            build/iso/
-            build/test/reports/
+            build/iso/*.iso
+            build/iso/*.sha256
+            build/iso/build-info.json
+            build/iso/package-manifest.json
+            build/iso/package-manifest.txt
+            build/iso/validation-report.json
+            build/test/reports/stage-*.json
+            build/test/reports/ci-acceptance-summary.json
+            build/test/reports/qemu-*.log
           if-no-files-found: error
+
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lxos-diagnostics-${{ github.run_id }}
+          path: |
+            build/iso/build.log
+            build/test/reports/
+          if-no-files-found: ignore

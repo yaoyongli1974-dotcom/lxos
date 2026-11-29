@@ -12,17 +12,36 @@
 - 构建/清理/校验/元数据脚本、`iso_check.py`、`build_info.py`、`package_manifest.py`；
 - 六个 `tests/build/` 测试文件与一个集成测试；
 - Makefile 七个 ISO 目标、CI 扩展、手动触发的 ISO 构建工作流；
-- LXOS-002 审计、架构、构建、QEMU、软件包审计、验收与构建说明文档。
+- LXOS-002 审计、架构、构建、QEMU、软件包审计、验收与构建说明文档；
+- LXOS-003 真实性整改：`boot_status.py`、`ci_stage_status.py`、`package_provenance.py`；
+- 分阶段 QEMU 启动证据模型、xorriso ISO 结构检查、真实/静态 Live Build 配置分离、
+  CI 阶段证据落盘与 10 份 LXOS-003 验收/证据报告。
 
 ### Changed
 
 - 唯一版本源 `VERSION` 由 `0.1.0-dev` 升级为 `0.2.0-dev`；
-- README 更新为 0.2 阶段状态；`build/README.md` 改为描述实际构建产物目录。
+- README 更新为 0.2 阶段状态；`build/README.md` 改为描述实际构建产物目录；
+- `iso_check.py` 由原始字节标记扫描改为 xorriso ISO9660 文件列表证据；
+- `package_manifest.py` 不再默认宣称官方来源，改为基于 APT 证据判定，缺省为 `unknown`；
+- QEMU 启动结果不再由进程启动冒充，改为 `qemu_process`/`uefi_boot`/`bootloader`/`kernel_boot`/`live_system` 五阶段独立判定；
+- Makefile 新增 `iso-static-check`，`iso-config-check` 改为需要 `lb` 的真实配置检查；CI 以阶段证据文件判定状态。
 
-### Blocked
+### Verified
 
-- 当前环境缺少 live-build、debootstrap、xorriso、mksquashfs、QEMU 与 OVMF；
-  未执行真实 ISO 构建与启动测试，状态为 BLOCKED，详见验收报告。
+- 在用户明确授权安装缺失组件后，已生成真实 ISO：`build/iso/lxos-0.2.0-dev-amd64.iso`，
+  1137246208 字节，SHA256 `f8e9754d11c5bf4b6cf6c896f3c588c7d2162e78cc37021e07366c8d9ecd1752`；
+- 真实 `xorriso` 结构验证 PASS：296 文件、EFI/GRUB/kernel/initrd/SquashFS 齐全，
+  SquashFS 有效 4.0 超级块，`/etc/lxos-release` 身份 PASS，包清单 981 包；
+- 真实 QEMU/UEFI 五阶段启动 PASS：固件、GRUB、内核 6.12.118、Live 登录提示均有串口证据；
+  报告见 `build/iso/validation-report.json` 与 `build/iso/canonical-qemu/reports/qemu-iso.json`。
+
+### Blocked / NOT VERIFIED
+
+- GitHub Actions 尚未实际运行；交互式 XFCE 桌面、中文输入法与网络运行时尚未取证；
+- 真实包来源证据不足，981 个包保持 `unknown`，没有声明任何 `verified`；
+- 工作树尚未提交、推送、打 Tag 或发布 Release。详见
+  [LXOS-002 验收报告](docs/development/rc/LXOS-002-ACCEPTANCE-REPORT.md) 与
+  [LXOS-003 整改验收总报告](docs/development/rc/LXOS-003/00-LXOS-003-MASTER-ACCEPTANCE.md)。
 
 ## [0.1.0-dev] — 初始基线
 
@@ -47,4 +66,6 @@
 ### Notes
 
 - 许可证待项目所有者确认；
-- 本轮不构建 Debian 系统或 ISO，不发布正式版本。
+- 本轮不构建 Debian 系统或 ISO，不发布正式版本；
+- LXOS-003 最终判定为 **PASS**（技术改造与真实启动验证通过），但 ISO 发布准备状态仍为
+  NOT READY：交互式运行时取证、GitHub Actions 真实运行与用户授权发布尚未完成。

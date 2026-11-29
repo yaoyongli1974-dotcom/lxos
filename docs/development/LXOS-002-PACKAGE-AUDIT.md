@@ -42,3 +42,32 @@
 `build/iso/package-manifest.txt/json` 必须由真实 chroot 的
 `/var/lib/dpkg/status` 解析得到。缺失真实 status 时 `lxos-build-iso` 直接失败，
 不会用计划清单伪造 manifest。
+
+## 5. 来源证据模型（LXOS-003 修订）
+
+dpkg status 只能证明“某个包已安装及其版本”，不能证明该 DEB 的实际下载来源。
+manifest 现在区分两类事实：
+
+- **安装事实**：来自 `dpkg status`，字段 `package` / `version` / `architecture` /
+  `installed` 语义。
+- **来源事实**：来自显式传入的 APT 证据，字段 `source.status` /
+  `source.uri` / `source.evidence`；兼容旧消费者的 `repository` 字段保留为字符串。
+
+来源状态及依据：
+
+| 状态 | 依据 |
+| --- | --- |
+| `verified` | APT `Get:` 日志中存在与已安装名称、版本一致的下载记录，且 URI 可分类 |
+| `configured` | 仅有同包历史版本下载记录，当前版本来源不完整 |
+| `local` | 下载记录 URI 为 `file:` |
+| `third_party` | 下载记录 URI 主机不是 `debian.org` 子域 |
+| `mixed` | 同一名称/版本存在多个不同下载 URI |
+| `unknown` | 只有 dpkg 状态或安装历史，没有下载证据；或签名校验失败 |
+
+APT 源配置（`.list` 与 Deb822 `.sources`）用于判断 configured 与显式签名密钥证据，
+但**不会**从当前配置反推历史安装来源。若 term.log 中出现 `NO_PUBKEY` 等失败记录，
+对应下载记录不得判为 `verified`。
+
+真实构建时 `lxos-build-iso` 会把 chroot 内 `/etc/apt`、`/var/log/apt/term.log`、
+`/var/log/apt/history.log`（若存在）传给 `lxos-generate-manifest`。这些文件缺失时，
+所有包来源为 `unknown`，并在 manifest 中如实记录，不会声明 Debian 官方来源。

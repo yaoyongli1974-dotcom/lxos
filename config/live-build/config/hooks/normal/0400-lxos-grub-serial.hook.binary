@@ -1,0 +1,17 @@
+#!/bin/sh
+# Enable a GRUB menu timeout and serial console so automated QEMU boots can
+# observe bootloader and kernel evidence on ttyS0. Live-build generates
+# boot/grub/grub.cfg earlier in the binary stage; binary hooks run last.
+set -e
+
+CFG="boot/grub/grub.cfg"
+[ -f "$CFG" ] || exit 0
+
+if ! grep -q '^set timeout=' "$CFG"; then
+	printf '\nset timeout=5\n' >> "$CFG"
+fi
+if ! grep -q '^serial --unit=0' "$CFG"; then
+	printf 'serial --unit=0 --speed=115200\n' >> "$CFG"
+	printf 'terminal_input serial console\n' >> "$CFG"
+	printf 'terminal_output serial console\n' >> "$CFG"
+fi

@@ -38,18 +38,23 @@ Installed-Size: 8000
 """
 
 
-def run_manifest(status: Path, output_dir: Path) -> subprocess.CompletedProcess[str]:
+def run_manifest(
+    status: Path, output_dir: Path, extra: list[str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    command = [
+        sys.executable,
+        str(MANIFEST),
+        "--root",
+        str(ROOT),
+        "--dpkg-status",
+        str(status),
+        "--output-dir",
+        str(output_dir),
+    ]
+    if extra:
+        command.extend(extra)
     return subprocess.run(
-        [
-            sys.executable,
-            str(MANIFEST),
-            "--root",
-            str(ROOT),
-            "--dpkg-status",
-            str(status),
-            "--output-dir",
-            str(output_dir),
-        ],
+        command,
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -78,3 +83,51 @@ def test_missing_status_file_fails(tmp_path: Path) -> None:
     result = run_manifest(tmp_path / "missing", tmp_path / "out")
     assert result.returncode != 0
     assert "not found" in result.stderr
+
+
+def test_manifest_marks_unknown_without_apt_evidence(tmp_path: Path) -> None:
+    status = tmp_path / "status"
+    status.write_text(STATUS, encoding="utf-8")
+    output_dir = tmp_path / "out"
+    result = run_manifest(status, output_dir)
+    assert result.returncode == 0, result.stderr
+    document = json.loads((output_dir / "package-manifest.json").read_text(encoding="utf-8"))
+    assert document["provenance_summary"]["unknown"] == 2
+    assert document["provenance_download_records"] == 0
+    for item in document["packages"]:
+        assert item["source"]["status"] == "unknown"
+        assert isinstance(item["repository"], str)
+        assert "verified via apt-secure" not in item["repository"]
+        assert "unknown" in item["repository"]
+
+
+def test_manifest_records_official_download_evidence(tmp_path: Path) -> None:
+    status = tmp_path / "status"
+    status.write_text(STATUS, encoding="utf-8")
+    apt = tmp_path / "etc" / "apt"
+    apt.mkdir(parents=True)
+    (apt / "sources.list").write_text("deb http://deb.debian.org/debian trixie main\n")
+    log = tmp_path / "term.log"
+    log.write_text(
+        "Get:1 http://deb.debian.org/debian trixie/main amd64 systemd 257.7-1 [8000 kB]\n",
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    result = run_manifest(
+        status,
+        output_dir,
+        ["--apt-sources-dir", str(apt), "--apt-log", str(log)],
+    )
+    assert result.returncode == 0, result.stderr
+    document = json.loads((output_dir / "package-manifest.json").read_text(encoding="utf-8"))
+    items = {item["package"]: item for item in document["packages"]}
+    assert items["systemd"]["source"]["status"] == "verified"
+    assert items["fcitx5"]["source"]["status"] == "unknown"
+    assert document["provenance_summary"] == {
+        "verified": 1,
+        "unknown": 1,
+        "configured": 0,
+        "local": 0,
+        "third_party": 0,
+        "mixed": 0,
+    }

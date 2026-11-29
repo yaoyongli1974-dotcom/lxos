@@ -3,7 +3,8 @@
 ## 1. 数据流
 
 ```
-VERSION ──> auto/config --check / lb config ──> config/live-build/config/
+VERSION ──> auto/config --check (静态) ──> config/live-build/config/
+          └─> lxos-check-live-build-config (真实 lb config) ──> 构建配置树
                                                   ├─ package-lists/*.list.chroot
                                                   ├─ includes.chroot/
                                                   └─ hooks/{normal,live}/*.hook.chroot
@@ -23,10 +24,18 @@ VERSION ──> auto/config --check / lb config ──> config/live-build/config
 
 - `config/live-build/auto/config`：唯一生成 `lb config` 参数的位置。锁定发行版、架构、
   镜像类型、引导器与压缩方式；只接受经过白名单校验的环境变量覆盖。其 `--check` 模式
-  在不安装 live-build 的机器上也能验证配置。
+  **只做静态检查**（输出 `Static config check: PASS` 与 `live_build_config = NOT VERIFIED`），
+  不执行也不声称 `lb config` 成功。
+- `scripts/build/lxos-check-live-build-config`：真实 Live Build 配置验证层。先运行静态检查，
+  再实际执行 `lb config`，分别记录 `static_config_check` 与 `live_build_config_check`；
+  缺少 `lb` 时记录 BLOCKED 并以退出码 2 返回，绝不把静态 PASS 当作真实配置 PASS。
 - `config/live-build/auto/build`：调用 `lb build`，要求显式 `LXOS_ALLOW_ROOT=1`；
   使用 `PIPESTATUS` 保留 `lb` 的真实退出码。
 - `config/live-build/auto/clean`：只在本目录内执行 `lb clean`，支持 `--cache`/`--purge`。
+
+验证层次互不替代：`static_config_check`（文件/参数）、`live_build_config_check`（真实 `lb config`）、
+`live_build_execution`（真实 ISO 构建）、`iso_artifact_validation`（xorriso 结构）、
+`qemu_uefi_boot_test` 与 `live_system_boot_test`（真实启动证据）。上一层 PASS 不能推导下一层 PASS。
 
 ## 3. 包清单策略
 

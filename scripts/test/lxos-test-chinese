@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Chinese environment checks: static package evidence + runtime NOT_TESTED.
+# Chinese environment checks: static package evidence + runtime NOT_VERIFIED.
 
 set -uo pipefail
 
@@ -10,51 +10,51 @@ usage() {
 Usage: lxos-test-chinese [--output-dir DIR]
 
 Verifies Chinese locale/font/input-method packages in the REAL manifest and
-records runtime Chinese input checks as NOT_TESTED unless interactive proof
+records runtime Chinese input checks as NOT_VERIFIED unless interactive proof
 is supplied manually.
 EOF
 }
 
-ROOT="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || { echo "root not found" >&2; exit 1; }
+ROOT="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || { echo "root not found" >&2; exit 5; }
 OUTPUT_DIR="${ROOT}/build/test"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
-        *) echo "unknown option: $1" >&2; exit 2 ;;
+        *) echo "unknown option: $1" >&2; exit 4 ;;
     esac
 done
 LXOS_TEST_REPORT="${OUTPUT_DIR}/reports/chinese.json"
-MANIFEST="${ROOT}/build/iso/package-manifest.json"
+LXOS_TEST_REQUIRED="Chinese package set"
 mkdir -p "${OUTPUT_DIR}/reports"
 
+MANIFEST="${ROOT}/build/iso/package-manifest.json"
 if [[ ! -f "$MANIFEST" ]]; then
-    lxos_record "Chinese package set" BLOCKED "package-manifest.json missing (no real build)"
-    lxos_record "zh_CN.UTF-8 locale" NOT_TESTED "not verified"
-    lxos_record "Chinese fonts" NOT_TESTED "not verified"
-    lxos_record "Fcitx5 input method" NOT_TESTED "not verified"
+    lxos_record "Chinese package set" FAIL "package-manifest.json missing (no real build)"
+    lxos_record "zh_CN.UTF-8 locale" NOT_VERIFIED "not verified"
+    lxos_record "Chinese fonts" NOT_VERIFIED "not verified"
+    lxos_record "Fcitx5 input method" NOT_VERIFIED "not verified"
     lxos_write_report
-    echo "STATUS: BLOCKED (see $LXOS_TEST_REPORT)"
-    exit 1
+    exit "$LXOS_TEST_EXIT_CODE"
 fi
 
-python3 -c '
+RESULT="$(python3 -c '
 import json,sys
 data=json.load(open(sys.argv[1],encoding="utf-8"))
 names={p["package"] for p in data.get("packages",[])}
 required=["locales","fonts-noto-cjk","fcitx5","fcitx5-chinese-addons","fcitx5-frontend-gtk3","fcitx5-frontend-qt5"]
 missing=[p for p in required if p not in names]
 print("PASS" if not missing else "FAIL:" + ",".join(missing))
-' "$MANIFEST" > "${OUTPUT_DIR}/reports/chinese-static.txt"
-RESULT="$(cat "${OUTPUT_DIR}/reports/chinese-static.txt")"
+' "$MANIFEST")"
+printf '%s\n' "$RESULT" > "${OUTPUT_DIR}/reports/chinese-static.txt"
 
 if [[ "$RESULT" == "PASS" ]]; then
     lxos_record "Chinese package set" PASS "locale, fonts and Fcitx5 present in real manifest"
 else
     lxos_record "Chinese package set" FAIL "$RESULT"
 fi
-lxos_record "zh_CN.UTF-8 locale" NOT_TESTED "requires booted session"
-lxos_record "Chinese fonts rendering" NOT_TESTED "requires booted session"
-lxos_record "Fcitx5 input method" NOT_TESTED "requires interactive input test"
+lxos_record "zh_CN.UTF-8 locale" NOT_VERIFIED "requires booted session"
+lxos_record "Chinese fonts rendering" NOT_VERIFIED "requires booted session"
+lxos_record "Fcitx5 input method" NOT_VERIFIED "requires interactive input test"
 lxos_write_report
-[[ "$RESULT" == "PASS" ]]
+exit "$LXOS_TEST_EXIT_CODE"

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Boot the LX OS ISO in QEMU with OVMF (UEFI) and collect a serial log.
+# Boot the LX OS ISO in QEMU with OVMF and record stage-separated evidence.
+#
+# Process creation is NOT boot evidence. UEFI, bootloader, kernel and live
+# system stages are only recorded as PASS when a real log line supports them.
 
 set -uo pipefail
 
@@ -8,70 +11,162 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-test-common"
 usage() {
     cat <<'EOF'
 Usage: lxos-test-iso [--iso PATH] [--timeout SECONDS] [--output-dir DIR]
+                     [--qemu PATH] [--ovmf PATH]
 
-Boots the ISO with QEMU + OVMF, captures the serial console, and reports
-boot evidence. Interactive desktop/network/input-method checks require the
-manual procedure in docs/development/LXOS-002-QEMU-TEST-GUIDE.md.
+Boots the ISO with QEMU + OVMF, captures serial and firmware debug logs, and
+records qemu_process / uefi_boot / bootloader / kernel_boot / live_system
+independently. Exit codes: 0 all required PASS, 1 FAIL, 2 BLOCKED,
+3 TIMEOUT, 4 invalid input, 5 internal error.
 EOF
 }
 
-ROOT="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || { echo "root not found" >&2; exit 1; }
+ROOT="$(lxos_test_root "$(dirname -- "${BASH_SOURCE[0]}")")" || { echo "root not found" >&2; exit 5; }
+TOOL="$(lxos_test_tools)" || exit 5
 OUTPUT_DIR="${ROOT}/build/test"
 ISO=""
 TIMEOUT=180
+QEMU_OVERRIDE=""
+OVMF_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --iso) ISO="$2"; shift 2 ;;
         --timeout) TIMEOUT="$2"; shift 2 ;;
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --qemu) QEMU_OVERRIDE="$2"; shift 2 ;;
+        --ovmf) OVMF_OVERRIDE="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
-        *) echo "unknown option: $1" >&2; exit 2 ;;
+        *) echo "unknown option: $1" >&2; exit 4 ;;
     esac
 done
+[[ "$TIMEOUT" =~ ^[1-9][0-9]*$ ]] || { echo "invalid --timeout: $TIMEOUT" >&2; exit 4; }
 [[ -n "$ISO" ]] || ISO="${ROOT}/build/iso/lxos-$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$ROOT/VERSION")-amd64.iso"
 LXOS_TEST_REPORT="${OUTPUT_DIR}/reports/qemu-iso.json"
+LXOS_TEST_REQUIRED="qemu_process,uefi_boot,bootloader,kernel_boot,live_system"
 mkdir -p "${OUTPUT_DIR}/qemu" "${OUTPUT_DIR}/reports"
 
-if ! lxos_test_preflight "$ISO"; then
-    lxos_record "QEMU binary" BLOCKED "not installed"
-    lxos_record "OVMF firmware" BLOCKED "not installed"
-    lxos_record "UEFI boot" BLOCKED "no QEMU/OVMF available"
-    lxos_record "Live boot" NOT_TESTED "requires a real boot"
-    lxos_write_report
-    echo "STATUS: BLOCKED (see $LXOS_TEST_REPORT)"
-    exit 1
+SERIAL="${OUTPUT_DIR}/qemu/serial.log"
+DEBUGCON="${OUTPUT_DIR}/qemu/ovmf-debugcon.log"
+QEMU_STDOUT="${OUTPUT_DIR}/qemu/qemu-stdout.log"
+: > "$SERIAL"
+: > "$DEBUGCON"
+: > "$QEMU_STDOUT"
+
+WRAPPER_PID=""
+cleanup() {
+    if [[ -n "$WRAPPER_PID" ]] && kill -0 "$WRAPPER_PID" 2>/dev/null; then
+        kill -TERM "$WRAPPER_PID" 2>/dev/null || true
+        wait "$WRAPPER_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+ISO_OK=1
+[[ -f "$ISO" && -s "$ISO" ]] || ISO_OK=0
+if [[ -n "$QEMU_OVERRIDE" ]]; then
+    [[ -x "$QEMU_OVERRIDE" ]] && LXOS_TEST_QEMU="$QEMU_OVERRIDE" || LXOS_TEST_QEMU=""
+else
+    LXOS_TEST_QEMU="$(command -v qemu-system-x86_64 2>/dev/null || true)"
+fi
+if [[ -n "$OVMF_OVERRIDE" ]]; then
+    [[ -f "$OVMF_OVERRIDE" ]] && LXOS_TEST_OVMF="$OVMF_OVERRIDE" || LXOS_TEST_OVMF=""
+else
+    LXOS_TEST_OVMF="$(lxos_test_ovmf_path 2>/dev/null || true)"
 fi
 
-SERIAL="${OUTPUT_DIR}/qemu/serial.log"
-: > "$SERIAL"
-printf 'Booting %s with OVMF=%s accel=%s\n' "$ISO" "$LXOS_TEST_OVMF" "$LXOS_TEST_KVM"
+if [[ "$ISO_OK" -eq 1 ]]; then
+    lxos_record "ISO input" PASS "$(stat -c%s "$ISO") bytes: $ISO"
+else
+    lxos_record "ISO input" FAIL "ISO file missing or empty: $ISO"
+fi
+[[ -n "$LXOS_TEST_QEMU" ]] && lxos_record "QEMU binary" PASS "$LXOS_TEST_QEMU" \
+    || lxos_record "QEMU binary" BLOCKED "qemu-system-x86_64 not installed"
+[[ -n "$LXOS_TEST_OVMF" ]] && lxos_record "OVMF firmware" PASS "$LXOS_TEST_OVMF" \
+    || lxos_record "OVMF firmware" BLOCKED "OVMF firmware not installed"
 
-QEMU_RC=0
-timeout --signal=TERM "${TIMEOUT}s" qemu-system-x86_64 \
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    LXOS_TEST_KVM="kvm"
+else
+    LXOS_TEST_KVM="tcg"
+    printf 'WARN: /dev/kvm not accessible; falling back to TCG emulation\n' >&2
+fi
+
+if [[ "$ISO_OK" -ne 1 || -z "$LXOS_TEST_QEMU" || -z "$LXOS_TEST_OVMF" ]]; then
+    for stage in qemu_process uefi_boot bootloader kernel_boot live_system; do
+        lxos_record "$stage" BLOCKED "preflight failed; no QEMU boot was attempted"
+    done
+    lxos_write_report
+    exit "$LXOS_TEST_EXIT_CODE"
+fi
+
+# Debian 13 OVMF_CODE_4M.fd must be loaded as a pflash drive with a writable
+# VARS copy; older layouts can still use -bios.
+FIRMWARE_ARGS=()
+if VARS_SRC="$(lxos_test_ovmf_vars_path "$LXOS_TEST_OVMF" 2>/dev/null)"; then
+    VARS_COPY="${OUTPUT_DIR}/qemu/OVMF_VARS.fd"
+    cp -- "$VARS_SRC" "$VARS_COPY"
+    FIRMWARE_ARGS=(
+        -drive "if=pflash,format=raw,unit=0,file=${LXOS_TEST_OVMF},readonly=on"
+        -drive "if=pflash,format=raw,unit=1,file=${VARS_COPY}"
+    )
+    printf 'Using OVMF pflash: code=%s vars=%s\n' "$LXOS_TEST_OVMF" "$VARS_SRC"
+else
+    FIRMWARE_ARGS=(-bios "$LXOS_TEST_OVMF")
+fi
+
+printf 'Booting %s with OVMF=%s accel=%s timeout=%ss\n' \
+    "$ISO" "$LXOS_TEST_OVMF" "$LXOS_TEST_KVM" "$TIMEOUT"
+
+timeout --signal=TERM "${TIMEOUT}s" "$LXOS_TEST_QEMU" \
     -accel "$LXOS_TEST_KVM" \
     -m 2048 -smp 2 \
-    -bios "$LXOS_TEST_OVMF" \
+    "${FIRMWARE_ARGS[@]}" \
     -cdrom "$ISO" \
     -netdev user,id=lxosnet -device e1000,netdev=lxosnet \
     -display none -vnc :55 \
-    -serial "file:${SERIAL}" -monitor none \
-    >/dev/null 2>&1 || QEMU_RC=$?
+    -serial "file:${SERIAL}" \
+    -debugcon "file:${DEBUGCON}" \
+    -monitor none \
+    >"$QEMU_STDOUT" 2>&1 &
+WRAPPER_PID=$!
 
-# 124 is the expected timeout termination; 0 means QEMU exited on its own.
+sleep 1
+if ! kill -0 "$WRAPPER_PID" 2>/dev/null; then
+    QEMU_RC=0
+    wait "$WRAPPER_PID" || QEMU_RC=$?
+    WRAPPER_PID=""
+    lxos_record "qemu_process" FAIL "QEMU exited during startup (rc=${QEMU_RC}); see $QEMU_STDOUT"
+    for stage in uefi_boot bootloader kernel_boot live_system; do
+        lxos_record "$stage" BLOCKED "QEMU did not remain running"
+    done
+    lxos_write_report
+    exit "$LXOS_TEST_EXIT_CODE"
+fi
+lxos_record "qemu_process" PASS "process created and alive after 1s; this is NOT boot evidence"
+
+QEMU_RC=0
+wait "$WRAPPER_PID" || QEMU_RC=$?
+WRAPPER_PID=""
+
 if [[ "$QEMU_RC" -ne 0 && "$QEMU_RC" -ne 124 ]]; then
-    printf 'WARN: QEMU exited with code %s\n' "$QEMU_RC" >&2
+    lxos_record "QEMU execution" FAIL "unexpected QEMU exit code ${QEMU_RC}; see $QEMU_STDOUT"
 fi
 
-lxos_record "QEMU launch" PASS "QEMU started with OVMF UEFI firmware"
-lxos_record "UEFI boot" PASS "boot attempted with OVMF firmware"
-if grep -qiE 'Linux version|live-boot|squashfs|LX OS|Debian' "$SERIAL"; then
-    lxos_record "Kernel + Live boot evidence" PASS "boot messages found in serial log"
-else
-    lxos_record "Kernel + Live boot evidence" WARN "no boot evidence in serial log (graphics-only boot possible)"
+TIMED_OUT=0
+EVIDENCE_ARGS=(--log "$SERIAL" --debugcon "$DEBUGCON")
+if [[ "$QEMU_RC" -eq 124 ]]; then
+    TIMED_OUT=1
+    EVIDENCE_ARGS+=(--timed-out)
 fi
-lxos_record "XFCE desktop" NOT_TESTED "requires VNC screenshot/manual check"
-lxos_record "Chinese input method" NOT_TESTED "requires interactive session"
-lxos_record "Network" NOT_TESTED "requires interactive session"
+EVIDENCE="$(python3 "$TOOL" evidence "${EVIDENCE_ARGS[@]}")"
+while IFS='|' read -r name status detail; do
+    [[ -n "$name" ]] && lxos_record "$name" "$status" "$detail"
+done <<< "$EVIDENCE"
+
+lxos_record "XFCE desktop" NOT_VERIFIED "requires interactive VNC evidence"
+lxos_record "Chinese input method" NOT_VERIFIED "requires interactive session"
+lxos_record "Network" NOT_VERIFIED "requires interactive session"
 lxos_write_report
-echo "STATUS: see $LXOS_TEST_REPORT"
+exit "$LXOS_TEST_EXIT_CODE"

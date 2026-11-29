@@ -6,8 +6,8 @@ DIST := dist
 
 .PHONY: help install-dev lint format format-check typecheck test project-check \
         doc-check build package-check check pre-commit clean \
-        build-env-check iso-config-check iso-build iso-clean iso-validate \
-        iso-manifest iso-test
+        build-env-check iso-static-check iso-config-check iso-build iso-clean \
+        iso-validate iso-manifest iso-test
 
 .DEFAULT_GOAL := help
 
@@ -30,7 +30,8 @@ help:
 	@echo ""
 	@echo "ISO targets (require live-build / QEMU; never part of 'make check'):"
 	@echo "  make build-env-check  Read-only ISO build environment check"
-	@echo "  make iso-config-check Validate live-build configuration without building"
+	@echo "  make iso-static-check Static config check only (no lb, no build)"
+	@echo "  make iso-config-check Real lb config check (BLOCKED without lb)"
 	@echo "  make iso-build        Build the Debian 13 live ISO (root or sudo required)"
 	@echo "  make iso-clean        Safely clean live-build state under config/live-build"
 	@echo "  make iso-validate     Validate an existing ISO and its metadata"
@@ -76,8 +77,11 @@ check: lint format-check typecheck test project-check doc-check build package-ch
 build-env-check:
 	./scripts/build/lxos-check-build-env
 
-iso-config-check:
+iso-static-check:
 	./config/live-build/auto/config --check
+
+iso-config-check:
+	./scripts/build/lxos-check-live-build-config
 
 iso-build:
 	./scripts/build/lxos-build-iso $(ISO_BUILD_ARGS)

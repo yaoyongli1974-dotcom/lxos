@@ -7,11 +7,16 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lxos-common"
 
 usage() {
     cat <<'EOF'
-Usage: lxos-validate-iso [--iso PATH] [--output-dir DIR] [--json]
+Usage: lxos-validate-iso [--iso PATH] [--output-dir DIR] [--expected-version VERSION]
+                         [--xorriso PATH] [--unsquashfs PATH]
+                         [--check-squashfs-superblock] [--json]
 
-Runs structural checks (ISO type, SHA256, kernel, initramfs, squashfs,
-bootloaders, live boot config, build info, manifest). Runtime checks are
-reported as NOT_TESTED and are never converted to PASS.
+Runs structural checks using xorriso's real ISO9660 file listing: ISO type,
+SHA256, EFI, GRUB, kernel, initramfs, SquashFS, build info and manifest.
+Raw ISO byte-marker scanning is never used as file-existence evidence.
+Runtime checks are reported as NOT_TESTED and are never converted to PASS.
+SquashFS superblock/identity inspection is opt-in and extracts only into a
+bounded temporary directory.
 EOF
 }
 
@@ -19,6 +24,9 @@ ROOT="$(lxos_repo_root)"
 OUTPUT_DIR="${ROOT}/build/iso"
 ISO=""
 EXPECTED_VERSION=""
+XORRISO=""
+UNSQUASHFS=""
+CHECK_SQUASHFS=""
 JSON_FLAG=""
 
 while [[ $# -gt 0 ]]; do
@@ -26,6 +34,9 @@ while [[ $# -gt 0 ]]; do
         --iso) ISO="$2"; shift 2 ;;
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
         --expected-version) EXPECTED_VERSION="$2"; shift 2 ;;
+        --xorriso) XORRISO="$2"; shift 2 ;;
+        --unsquashfs) UNSQUASHFS="$2"; shift 2 ;;
+        --check-squashfs-superblock) CHECK_SQUASHFS="--check-squashfs-superblock"; shift ;;
         --json) JSON_FLAG="--json"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) lxos_die "unknown option: $1" ;;
@@ -37,6 +48,9 @@ done
 
 declare -a ARGS=(--root "$ROOT" --iso "$ISO" --output-dir "$OUTPUT_DIR" --report "${OUTPUT_DIR}/validation-report.json")
 [[ -n "$EXPECTED_VERSION" ]] && ARGS+=(--expected-version "$EXPECTED_VERSION")
+[[ -n "$XORRISO" ]] && ARGS+=(--xorriso "$XORRISO")
+[[ -n "$UNSQUASHFS" ]] && ARGS+=(--unsquashfs "$UNSQUASHFS")
+[[ -n "$CHECK_SQUASHFS" ]] && ARGS+=("$CHECK_SQUASHFS")
 [[ -n "$JSON_FLAG" ]] && ARGS+=("$JSON_FLAG")
 
 python3 "${ROOT}/tools/iso_check.py" "${ARGS[@]}"

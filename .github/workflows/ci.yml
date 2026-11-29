@@ -72,8 +72,8 @@ jobs:
       - name: Validate package metadata
         run: make package-check
 
-      - name: Live-build configuration check
-        run: make iso-config-check
+      - name: Static live-build configuration check (no lb required)
+        run: make iso-static-check
 
       - name: Package list checks
         run: python -m pytest tests/build -q

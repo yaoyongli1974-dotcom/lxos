@@ -2,10 +2,10 @@
 
 LX OS 是一款规划中的、基于 Debian Stable 的自主 Linux 桌面发行版，方向为轻量化、现代化桌面体验、普通用户友好、中文环境友好、系统应用自主研发与 AI 辅助。
 
-> **项目状态：0.2 Debian Base（ISO 构建管线已实现，实际 ISO 构建 BLOCKED）。**
-> 仓库包含 0.1 工程基线，以及 Debian Live Build 配置、构建/校验/测试脚本与相关文档。
-> **当前工作环境缺少 live-build/QEMU 等工具，尚未产出真实可启动 ISO；未进行硬件验证、
-> AI 助手或系统更新功能开发。**
+> **项目状态：0.2 Debian Base（LXOS-003 技术改造验收 PASS；真实可启动 ISO 已构建并通过 QEMU/UEFI 五阶段启动验证）。**
+> 仓库包含 0.1 工程基线，Debian Live Build 配置、构建/校验/测试脚本、CI 阶段证据模型与相关文档。
+> **真实 ISO 为 1137246208 字节，SHA256 `f8e9754d11c5bf4b6cf6c896f3c588c7d2162e78cc37021e07366c8d9ecd1752`。**
+> 交互式桌面/中文/网络运行时、GitHub Actions 真实运行与硬件实机仍未验证；AI 助手与系统更新未开发。
 
 ## 1. 项目介绍与目标
 
@@ -77,15 +77,20 @@ make check
 
 ## 13. ISO 构建与测试（0.2）
 
-构建管线已实现，但**实际 ISO 构建需要显式安装 live-build 等依赖**（本任务禁止静默修改宿主机），
-当前环境状态为 BLOCKED。只读预检与配置校验可随时执行：
+构建管线已实现。只读预检与静态配置校验不需要构建依赖，可随时执行：
+
+```sh
+make iso-static-check      # 静态配置检查，不需要 lb
+make build-env-check       # 依赖、磁盘、内存、网络只读预检
+```
+
+真实配置检查需要 `lb`，缺失时如实返回 BLOCKED（不会由静态 PASS 冒充）：
 
 ```sh
 make iso-config-check
-make build-env-check
 ```
 
-依赖安装后，由维护者显式执行：
+依赖安装后，由维护者显式执行（用户已批准本任务安装缺失组件）：
 
 ```sh
 make iso-build ISO_BUILD_ARGS="--with-sudo"
@@ -93,13 +98,20 @@ make iso-validate
 make iso-test
 ```
 
+本轮已实际产出并通过验证的 ISO：`build/iso/lxos-0.2.0-dev-amd64.iso`
+（1137246208 字节，SHA256 见上）。真实结构验证报告在 `build/iso/validation-report.json`，
+QEMU 五阶段启动证据在 `build/iso/canonical-qemu/reports/qemu-iso.json` 与串口日志。
+
 相关文档：[初始审计](docs/development/LXOS-002-INITIAL-AUDIT.md) ·
 [构建指南](docs/development/LXOS-002-BUILD-GUIDE.md) ·
 [QEMU 测试指南](docs/development/LXOS-002-QEMU-TEST-GUIDE.md) ·
 [软件包审计](docs/development/LXOS-002-PACKAGE-AUDIT.md) ·
 [Live Build 架构](docs/architecture/LXOS_LIVE_BUILD_ARCHITECTURE.md) ·
 [验收报告](docs/development/rc/LXOS-002-ACCEPTANCE-REPORT.md) ·
-[0.2.0-dev 构建说明](docs/releases/LXOS-0.2.0-dev-BUILD-NOTES.md)。
+[0.2.0-dev 构建说明](docs/releases/LXOS-0.2.0-dev-BUILD-NOTES.md) ·
+[LXOS-003 整改验收总报告](docs/development/rc/LXOS-003/00-LXOS-003-MASTER-ACCEPTANCE.md) ·
+[LXOS-003 未解决问题](docs/development/rc/LXOS-003/08-UNRESOLVED-ISSUES.md) ·
+[LXOS-003 发布准备结论](docs/development/rc/LXOS-003/09-RELEASE-READINESS.md)。
 
 ## 14. 参与开发
 
@@ -119,8 +131,10 @@ AI 必须遵循 [AI 开发规范](docs/development/AI_DEVELOPMENT_WORKFLOW.md) �
 
 ## 18. 当前未实现 / 未验证
 
-- ISO 构建管线已实现，但**真实 ISO 未产出**（缺少 live-build 等依赖，状态 BLOCKED）；
-- QEMU/UEFI 启动、桌面与中文输入运行时验证未执行（缺少 QEMU/OVMF）；
+- 真实 ISO 已产出并通过 xorriso 结构验证及 QEMU/UEFI 五阶段启动验证（LXOS-003 技术改造 PASS）；
+- 交互式 XFCE 桌面、中文输入法与网络运行时尚未取证（NOT_VERIFIED，需 VNC/会话证据）；
+- GitHub Actions 尚未实际运行；软件包来源证据不足，981 个包保持 `unknown`，未声明 `verified`；
+- 当前工作树未提交、未推送、未打 Tag、未发布 Release；
 - 自研 GUI 应用、系统服务与能力 API、AI 助手、DEB 系统包、安装器、系统更新、硬件兼容性验证均未实现。
 
 ## 19. 其他文档

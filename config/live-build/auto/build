@@ -39,7 +39,7 @@ printf 'Starting live-build at %s\n' "$(lxos_utc_now)" | tee -a "$LOG_FILE"
 cd "$LIVE_BUILD_DIR"
 # Pipeline to tee preserves lb's real exit status via PIPESTATUS.
 set -o pipefail
-lb build 2>&1 | tee -a "$LOG_FILE"
+lb build noauto 2>&1 | tee -a "$LOG_FILE"
 status=${PIPESTATUS[0]}
 
 printf 'live-build finished at %s with exit code %s\n' "$(lxos_utc_now)" "$status" | tee -a "$LOG_FILE"

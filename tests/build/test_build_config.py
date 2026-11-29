@@ -39,6 +39,10 @@ def test_config_check_succeeds_without_lb() -> None:
         "iso-hybrid",
         "syslinux grub-efi",
         "noroot username=lxos",
+        "Check level:       static (no lb config executed)",
+        "Static config check: PASS",
+        "live_build_config = NOT VERIFIED (lb config was not executed)",
+        # Compatibility alias for pre-LXOS-003 callers.
         "Config check: PASS",
     ):
         assert expected in result.stdout, expected

@@ -13,7 +13,9 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
+import package_provenance as provenance
 from lxos_meta import (
     ARCHITECTURE,
     DEBIAN_CODENAME,
@@ -38,8 +40,36 @@ KEY_COMPONENTS = frozenset(
 )
 
 
-def parse_dpkg_status(path: Path) -> list[dict[str, object]]:
-    """Parse installed packages from a dpkg status file."""
+def collect_provenance(
+    sources_dirs: list[Path], apt_logs: list[Path], apt_histories: list[Path]
+) -> dict[str, object]:
+    """Collect all available source evidence before reading dpkg status."""
+    sources: list[provenance.SourceConfig] = []
+    downloads: list[provenance.DownloadRecord] = []
+    history: list[provenance.DownloadRecord] = []
+    for directory in sources_dirs:
+        sources.extend(provenance.parse_sources_dir(directory))
+    for log in apt_logs:
+        downloads.extend(provenance.parse_apt_log(log))
+    for record in apt_histories:
+        history.extend(provenance.parse_apt_history(record))
+    failures = provenance.find_signature_failures([*apt_logs, *apt_histories])
+    return {
+        "sources": sources,
+        "downloads": downloads,
+        "history": history,
+        "signature_failures": failures,
+    }
+
+
+def parse_dpkg_status(
+    path: Path, evidence: dict[str, object] | None = None
+) -> list[dict[str, object]]:
+    """Parse installed packages from a dpkg status file.
+
+    Installation facts come from dpkg; source facts are attached only when
+    explicit APT evidence is supplied.
+    """
     if not path.is_file():
         raise MetadataError(f"dpkg status database not found: {path}")
 
@@ -67,6 +97,13 @@ def parse_dpkg_status(path: Path) -> list[dict[str, object]]:
         size_raw = current.get("Installed-Size", "0")
         size = int(size_raw) if size_raw.isdigit() else 0
         source = current.get("Source", "") or name
+        sources = cast("list[provenance.SourceConfig]", (evidence or {}).get("sources", []))
+        downloads = cast("list[provenance.DownloadRecord]", (evidence or {}).get("downloads", []))
+        history = cast("list[provenance.DownloadRecord]", (evidence or {}).get("history", []))
+        failures = cast("list[str]", (evidence or {}).get("signature_failures", []))
+        source_evidence = provenance.build_source_evidence(
+            name, version, sources, downloads, failures, history
+        )
         packages.append(
             {
                 "package": name,
@@ -74,7 +111,10 @@ def parse_dpkg_status(path: Path) -> list[dict[str, object]]:
                 "architecture": arch,
                 "installed_size_kb": size,
                 "source_package": source,
-                "repository": "Debian official (main), verified via apt-secure",
+                "repository": source_evidence["repository"],
+                "source": source_evidence,
+                "source_status": source_evidence["status"],
+                "source_evidence": source_evidence["evidence"],
                 "key_component": name in KEY_COMPONENTS,
             }
         )
@@ -96,7 +136,9 @@ def parse_dpkg_status(path: Path) -> list[dict[str, object]]:
     return packages
 
 
-def write_manifest(packages: list[dict[str, object]], output_dir: Path, root: Path) -> None:
+def write_manifest(
+    packages: list[dict[str, object]], output_dir: Path, root: Path, evidence: dict[str, object]
+) -> None:
     """Write both text and JSON manifests."""
     output_dir.mkdir(parents=True, exist_ok=True)
     txt_lines = ["# LX OS package manifest (from real build chroot)"]
@@ -117,6 +159,18 @@ def write_manifest(packages: list[dict[str, object]], output_dir: Path, root: Pa
         "architecture": ARCHITECTURE,
         "generated_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": "dpkg status database from actual build chroot",
+        "installation_facts_source": "dpkg status database (installed packages only)",
+        "provenance_model": "dpkg installation facts + APT download/source evidence",
+        "provenance_summary": provenance.summarise(packages),
+        "provenance_sources_configured": len(
+            cast("list[provenance.SourceConfig]", evidence.get("sources", []))
+        ),
+        "provenance_download_records": len(
+            cast("list[provenance.DownloadRecord]", evidence.get("downloads", []))
+        ),
+        "signature_verification_failures": cast(
+            "list[str]", evidence.get("signature_failures", [])
+        ),
         "package_count": len(packages),
         "packages": packages,
     }
@@ -131,12 +185,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, help="repository root (autodetected by default)")
     parser.add_argument("--dpkg-status", type=Path, required=True, help="real dpkg status file")
     parser.add_argument("--output-dir", type=Path, default=Path("build/iso"))
+    parser.add_argument(
+        "--apt-sources-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="APT sources directory (.list/.sources); repeatable",
+    )
+    parser.add_argument(
+        "--apt-log",
+        type=Path,
+        action="append",
+        default=[],
+        help="APT term.log containing Get records; repeatable",
+    )
+    parser.add_argument(
+        "--apt-history",
+        type=Path,
+        action="append",
+        default=[],
+        help="APT history.log containing install records; repeatable",
+    )
     args = parser.parse_args(argv)
 
     try:
         root = args.root or repo_root()
-        packages = parse_dpkg_status(args.dpkg_status)
-        write_manifest(packages, args.output_dir, root)
+        evidence = collect_provenance(args.apt_sources_dir, args.apt_log, args.apt_history)
+        packages = parse_dpkg_status(args.dpkg_status, evidence)
+        write_manifest(packages, args.output_dir, root, evidence)
     except (MetadataError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
