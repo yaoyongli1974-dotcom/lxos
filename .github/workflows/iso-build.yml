@@ -19,6 +19,13 @@ on:
 permissions:
   contents: read
 
+# Every stage records a real PENDING -> RUNNING -> terminal transition.  The
+# build id is unique per run attempt and is frozen into the ISO identity
+# before any build command executes.
+env:
+  CI_STATES_DIR: build/test/reports/states
+  LXOS_BUILD_ID: ${{ github.run_id }}-a${{ github.run_attempt }}-${{ github.sha }}
+
 concurrency:
   group: iso-build-${{ github.ref }}
   cancel-in-progress: false
@@ -46,6 +53,8 @@ jobs:
       - name: Validate workflow YAML (YAML_VALID)
         run: |
           set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage YAML_VALID --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           python - <<'PY'
           from pathlib import Path
 
@@ -70,11 +79,20 @@ jobs:
             --evidence .github/workflows/iso-build.yml .github/workflows/ci.yml \
             --details "Parsed all workflow YAML files; rc=${rc}" \
             --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage YAML_VALID --commit "${{ github.sha }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            --method "yaml.safe_load on every .github/workflows/*.yml" \
+            --evidence .github/workflows/iso-build.yml .github/workflows/ci.yml \
+            --error-summary "YAML_VALID rc=${rc}" \
+            --details "Parsed all workflow YAML files; rc=${rc}"
           exit "$rc"
 
       - name: Static configuration check (no build)
         run: |
           set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage static_config_check --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           make iso-static-check 2>&1 | tee build/test/reports/ci-static-config.log
           rc=${PIPESTATUS[0]}
           status=PASS
@@ -86,6 +104,13 @@ jobs:
             --evidence build/test/reports/ci-static-config.log \
             --details "Static check only; it does not prove real live-build configuration" \
             --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage static_config_check --commit "${{ github.sha }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            --method "config/live-build/auto/config --check (no lb config executed)" \
+            --evidence build/test/reports/ci-static-config.log \
+            --error-summary "static_config_check rc=${rc}" \
+            --details "Static check only; it does not prove real live-build configuration"
           exit "$rc"
 
       - name: Upload static stage evidence
@@ -132,8 +157,10 @@ jobs:
       - name: Install build dependencies and verify environment
         id: build-env
         run: |
-          mkdir -p build/test/reports
+          mkdir -p build/test/reports "$CI_STATES_DIR"
           set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage build_environment --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           (
             set -e
             echo "== resources before build =="
@@ -167,12 +194,21 @@ jobs:
             --evidence build/test/reports/build-environment.log \
             --details "Disk, memory, tool versions and env check are in the evidence log; rc=${rc}" \
             --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage build_environment --commit "${{ github.sha }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            --method "apt install on disposable runner + make build-env-check" \
+            --evidence build/test/reports/build-environment.log \
+            --error-summary "build_environment rc=${rc} status=${status}" \
+            --details "Disk, memory, tool versions and env check are in the evidence log; rc=${rc}"
           exit "$rc"
 
       - name: Real live-build configuration check
         id: live-config
         run: |
           set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage live_build_config_check --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           make iso-config-check 2>&1 | tee build/test/reports/ci-live-build-config.log
           rc=${PIPESTATUS[0]}
           status=FAIL
@@ -189,13 +225,23 @@ jobs:
             build/test/reports/ci-live-build-config.log \
             --details "Real lb config execution; static PASS does not imply this PASS; rc=${rc}" \
             --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage live_build_config_check --commit "${{ github.sha }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            --method "config/live-build/auto/config real mode via make iso-config-check" \
+            --evidence build/test/reports/live-build-config.json \
+            build/test/reports/ci-live-build-config.log \
+            --error-summary "live_build_config_check rc=${rc} status=${status}" \
+            --details "Real lb config execution; static PASS does not imply this PASS; rc=${rc}"
           exit "$rc"
 
       - name: Build ISO
         id: iso-build
         run: |
           set +e
-          args="--with-sudo"
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage live_build_execution --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
+          args="--with-sudo --build-id $LXOS_BUILD_ID"
           if [ "${{ inputs.no-cache }}" = "true" ]; then args="$args --no-cache"; fi
           if [ "${{ inputs.force }}" = "true" ]; then args="$args --force"; fi
           make iso-build ISO_BUILD_ARGS="$args" 2>&1 | tee build/test/reports/iso-build.log
@@ -213,12 +259,22 @@ jobs:
             --evidence build/test/reports/iso-build.log build/iso/build.log \
             --details "ISO build execution rc=${rc}; artifact presence checked in later stage" \
             --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage live_build_execution --commit "${{ github.sha }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            --method "make iso-build (real lb build, no simulated ISO); identity frozen before build" \
+            --evidence build/test/reports/iso-build.log build/iso/build.log \
+            build/iso/build-identity.json \
+            --error-summary "live_build_execution rc=${rc} status=${status}" \
+            --details "ISO build execution rc=${rc}; artifact presence checked in later stage"
           exit "$rc"
 
       - name: Validate ISO structure
         id: iso-validation
         run: |
           set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage iso_artifact_validation --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           make iso-validate 2>&1 | tee build/test/reports/iso-validation.log
           rc=${PIPESTATUS[0]}
           status=FAIL
@@ -234,12 +290,23 @@ jobs:
             --evidence build/iso/validation-report.json build/test/reports/iso-validation.log \
             --details "Structural validation only; it does not prove the system boots; rc=${rc}" \
             --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage iso_artifact_validation --commit "${{ github.sha }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            --method "xorriso ISO9660 listing + kernel/initrd/squashfs checks" \
+            --evidence build/iso/validation-report.json build/test/reports/iso-validation.log \
+            --error-summary "iso_artifact_validation rc=${rc} status=${status}" \
+            --details "Structural validation only; it does not prove the system boots; rc=${rc}"
           exit "$rc"
 
       - name: QEMU/UEFI boot test
         id: qemu-test
         run: |
           set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage qemu_uefi_boot_test --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage live_system_boot_test --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           make iso-test 2>&1 | tee build/test/reports/qemu-test.log
           rc=${PIPESTATUS[0]}
           status=$(python - <<'PY'
@@ -290,12 +357,30 @@ jobs:
             --evidence build/test/reports/qemu-iso.json \
             --details "Live system status is independent of kernel boot" \
             --commit "${{ github.sha }}"
+          transition=$(python -c 'import sys; s=sys.argv[1]; print("pass" if s=="PASS" else "fail" if s in ("FAIL","TIMEOUT","BLOCKED") else "skip")' "$status")
+          live_transition=$(python -c 'import sys; s=sys.argv[1]; print("pass" if s=="PASS" else "fail" if s in ("FAIL","TIMEOUT","BLOCKED") else "skip")' "$live_status")
+          python tools/ci_stage_status.py "$transition" --dir "$CI_STATES_DIR" \
+            --stage qemu_uefi_boot_test --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
+            --method "boot-stage evidence from qemu-iso.json" \
+            --evidence build/test/reports/qemu-iso.json \
+            --error-summary "qemu_uefi_boot_test status=${status} rc=${rc}" \
+            --details "QEMU test rc=${rc}; status comes from the report"
+          python tools/ci_stage_status.py "$live_transition" --dir "$CI_STATES_DIR" \
+            --stage live_system_boot_test --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
+            --method "live_system record in qemu-iso.json" \
+            --evidence build/test/reports/qemu-iso.json \
+            --error-summary "live_system_boot_test status=${live_status}" \
+            --details "Live system status is independent of kernel boot"
           exit "$rc"
 
       - name: Live desktop, Chinese and network runtime evidence
         id: runtime-evidence
         run: |
           set +e
+          for stage in desktop_runtime chinese_runtime network_runtime; do
+            python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+              --stage "$stage" --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
+          done
           make iso-runtime-test RUNTIME_ARGS="--iso build/iso/lxos-0.2.0-dev-amd64.iso --output-dir build/iso/runtime-evidence --timeout 120" \
             2>&1 | tee build/test/reports/runtime-evidence.log
           rc=${PIPESTATUS[0]}
@@ -330,6 +415,13 @@ jobs:
               --evidence build/test/reports/runtime-evidence.log \
               --details "Runtime probe rc=${rc}; stage evidence comes from the probe report, never from process existence" \
               --commit "${{ github.sha }}"
+            transition=$(python -c 'import sys; s=sys.argv[1]; print("pass" if s=="PASS" else "fail" if s in ("FAIL","TIMEOUT","BLOCKED") else "skip")' "$status")
+            python tools/ci_stage_status.py "$transition" --dir "$CI_STATES_DIR" \
+              --stage "$name" --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
+              --method "qemu_runtime_probe serial + QEMU monitor screendump evidence" \
+              --evidence build/iso/runtime-evidence/runtime-evidence.json \
+              --error-summary "${name} status=${status} rc=${rc}" \
+              --details "Stage evidence comes from the probe report; rc=${rc}"
           done
           exit "$rc"
 
@@ -337,6 +429,8 @@ jobs:
         id: artifact-integrity
         run: |
           set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage artifact_integrity --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           iso_file=$(find build/iso -maxdepth 1 -type f -name '*.iso' -print -quit)
           missing=""
           if [ -z "$iso_file" ] || [ ! -s "$iso_file" ]; then missing="$missing ISO"; fi
@@ -361,7 +455,91 @@ jobs:
             build/iso/build-info.json build/iso/package-manifest.json \
             --details "Missing:${missing:- none}; rc=${rc}" \
             --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage artifact_integrity --commit "${{ github.sha }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            --method "sha256sum -c plus required metadata files" \
+            --evidence build/test/reports/artifact-integrity.log \
+            build/iso/build-info.json build/iso/package-manifest.json \
+            --error-summary "artifact_integrity rc=${rc} status=${status} missing=${missing:-none}" \
+            --details "Missing:${missing:- none}; rc=${rc}"
           exit "$rc"
+
+      - name: Verify APT provenance evidence integrity
+        id: apt-provenance
+        if: always()
+        run: |
+          set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage apt_provenance_integrity --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
+          python tools/apt_provenance_verify.py \
+            --output build/iso/apt-provenance-verification.json
+          rc=$?
+          status=FAIL
+          if [ "$rc" -eq 0 ]; then status=PASS; fi
+          python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage apt_provenance_integrity \
+            --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
+            --method "read-only S0-S4 evidence integrity audit of package-manifest.json" \
+            --evidence build/iso/package-manifest.json \
+            build/iso/apt-provenance-verification.json \
+            --error-summary "apt provenance audit rc=${rc}" \
+            --details "No provenance grade is upgraded; missing evidence stays NOT VERIFIED"
+          exit "$rc"
+
+      - name: Verify lifecycle state integrity
+        id: stage-evidence
+        if: always()
+        run: |
+          set +e
+          python tools/ci_stage_status.py state-report --dir "$CI_STATES_DIR" \
+            > build/test/reports/ci-stage-state-report.json
+          rc=$?
+          python tools/ci_stage_status.py stage \
+            --stage stage_evidence_integrity --status "$([ "$rc" -eq 0 ] && echo PASS || echo FAIL)" \
+            --method "state-report checks PENDING/RUNNING leftovers, legal transitions and retry contiguity" \
+            --output build/test/reports/stage-stage_evidence_integrity.json \
+            --evidence build/test/reports/ci-stage-state-report.json \
+            --details "Derived from real per-attempt state files; rc=${rc}" \
+            --commit "${{ github.sha }}"
+          exit "$rc"
+
+      - name: Emit cloud CI identity metadata
+        id: ci-metadata
+        if: ${{ always() && steps.iso-validation.outcome == 'success' }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          iso = next(Path("build/iso").glob("*.iso"), None)
+          digest = ""
+          if iso is not None and iso.is_file():
+              h = hashlib.sha256()
+              with iso.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+          document = {
+              "ci_provider": "github-actions",
+              "ci_workflow": os.environ.get("GITHUB_WORKFLOW", ""),
+              "ci_run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "ci_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+              "ci_ref": os.environ.get("GITHUB_REF", ""),
+              "ci_event_name": os.environ.get("GITHUB_EVENT_NAME", ""),
+              "ci_actor": os.environ.get("GITHUB_ACTOR", ""),
+              "ci_job": os.environ.get("GITHUB_JOB", ""),
+              "ci_repository": os.environ.get("GITHUB_REPOSITORY", ""),
+              "ci_runner": f"{os.environ.get('RUNNER_OS', '')}/{os.environ.get('RUNNER_ARCH', '')}",
+              "source_commit": os.environ.get("GITHUB_SHA", ""),
+              "iso_sha256": digest,
+          }
+          Path("build/iso/ci-metadata.json").write_text(
+              json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
 
       - name: Acceptance summary
         if: always()
@@ -399,9 +577,24 @@ jobs:
         id: artifact-binding
         if: ${{ always() && steps.iso-validation.outcome == 'success' }}
         run: |
+          set +e
+          python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
+            --stage artifact_binding --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           python tools/artifact_binding.py \
             --expected-commit "${{ github.sha }}" \
+            --identity build/iso/build-identity.json \
+            --ci-metadata build/iso/ci-metadata.json \
             --output build/iso/artifact-binding.json
+          rc=$?
+          python tools/ci_stage_status.py "$([ "$rc" -eq 0 ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage artifact_binding \
+            --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
+            --method "strong artifact binding with frozen identity and cloud CI metadata" \
+            --evidence build/iso/artifact-binding.json build/iso/build-identity.json \
+            build/iso/ci-metadata.json \
+            --error-summary "strong artifact binding rc=${rc}" \
+            --details "Fail-closed checks across ISO, identity, manifest, reports and CI run"
+          exit "$rc"
 
       - name: Upload validated build artifacts
         if: ${{ steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' && steps.artifact-binding.outcome == 'success' }}
@@ -415,11 +608,16 @@ jobs:
             build/iso/package-manifest.json
             build/iso/package-manifest.txt
             build/iso/validation-report.json
+            build/iso/build-identity.json
+            build/iso/ci-metadata.json
             build/iso/artifact-binding.json
+            build/iso/apt-provenance-verification.json
             build/iso/canonical-qemu/reports/*.json
             build/iso/runtime-evidence/runtime-evidence.json
             build/iso/runtime-evidence/*.ppm
             build/test/reports/stage-*.json
+            build/test/reports/states/*.json
+            build/test/reports/ci-stage-state-report.json
             build/test/reports/ci-acceptance-summary.json
             build/test/reports/qemu-*.log
           if-no-files-found: error

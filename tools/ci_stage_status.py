@@ -10,8 +10,11 @@ never be reported as a successful build or boot test.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import sys
+import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,12 +32,15 @@ from boot_status import (
 
 CONDITIONAL = "CONDITIONAL PASS"
 
-# Stage lifecycle. A stage is created as RUNNING, then closed exactly once with
-# a terminal status. Illegal transitions and unfinished stages are evidence of
+# Stage lifecycle. A stage is created as PENDING, moves to RUNNING when its
+# command actually starts, and is closed exactly once with a terminal status.
+# Illegal transitions, skipped attempts and unfinished stages are evidence of
 # an incomplete CI run, never of success.
+PENDING = "PENDING"
 RUNNING = "RUNNING"
 TERMINAL_STATUSES = frozenset({PASS, FAIL, BLOCKED, TIMEOUT, SKIP, NOT_VERIFIED})
 LEGAL_TRANSITIONS: dict[str, frozenset[str]] = {
+    PENDING: frozenset({RUNNING, SKIP, BLOCKED, NOT_VERIFIED}),
     RUNNING: TERMINAL_STATUSES,
     PASS: frozenset(),
     FAIL: frozenset(),
@@ -106,15 +112,343 @@ def utc_now() -> str:
 
 
 def _atomic_write_json(output: Path, document: dict[str, Any]) -> None:
-    """Write JSON atomically so a crash never leaves a half-written stage file."""
-    import os
+    """Durably replace a JSON file without ever exposing a partial document.
 
+    The temporary file is unique per process, flushed and fsynced before the
+    atomic rename, and is always removed if any step fails.
+    """
+    output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_name(output.name + ".tmp")
-    temporary.write_text(
-        json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    temporary = output.with_name(f".{output.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, output)
+        directory_fd = os.open(output.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
+
+
+# ---- P1-1: real per-attempt lifecycle state machine -----------------------
+
+STATE_SCHEMA = "lxos-ci-stage-state-1"
+STAGE_STATES = frozenset(LEGAL_TRANSITIONS)
+RETRYABLE_STATUSES = frozenset({FAIL, BLOCKED, TIMEOUT})
+
+
+class StageStateError(ValueError):
+    """Raised for an illegal lifecycle transition or malformed state file."""
+
+
+def state_file(directory: Path, stage: str, attempt: int = 1) -> Path:
+    """Return the state file for one stage attempt."""
+    if attempt < 1:
+        raise StageStateError("attempt must be a positive integer")
+    return Path(directory) / f"state-{stage}.attempt-{attempt:02d}.json"
+
+
+def state_files(directory: Path) -> list[Path]:
+    """Return all stage state files in deterministic attempt order."""
+    root = Path(directory)
+    if not root.is_dir():
+        return []
+    return sorted(root.glob("state-*.attempt-*.json"))
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    """Load and validate one persisted stage state."""
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise StageStateError(f"cannot read state {path}: {exc}") from exc
+    if not isinstance(document, dict):
+        raise StageStateError(f"state is not a JSON object: {path}")
+    if document.get("schema") != STATE_SCHEMA:
+        raise StageStateError(f"unsupported state schema in {path}")
+    status = str(document.get("status", ""))
+    if status not in STAGE_STATES:
+        raise StageStateError(f"invalid state status {status!r} in {path}")
+    for key in ("stage", "stage_attempt", "started_at", "transitions"):
+        if key not in document:
+            raise StageStateError(f"missing state field {key} in {path}")
+    transitions = document["transitions"]
+    if not isinstance(transitions, list) or not transitions:
+        raise StageStateError(f"state has no transition history: {path}")
+    previous = ""
+    for index, step in enumerate(transitions):
+        if not isinstance(step, dict):
+            raise StageStateError(f"malformed transition in {path}")
+        source = str(step.get("from", ""))
+        target = str(step.get("to", ""))
+        if index == 0 and source == "" and target == PENDING:
+            previous = target
+            continue
+        if source != previous or target not in LEGAL_TRANSITIONS.get(source, frozenset()):
+            raise StageStateError(f"illegal transition {source} -> {target} in {path}")
+        previous = target
+    if previous != status:
+        raise StageStateError(f"transition history ends at {previous}, not {status}: {path}")
+    return document
+
+
+def create_state(
+    directory: Path,
+    stage: str,
+    *,
+    commit: str = "",
+    build_id: str = "",
+    ci_environment: dict[str, str] | None = None,
+    stage_id: str | None = None,
+    attempt: int = 1,
+    retry_of: str = "",
+    blocked_by: str = "",
+) -> dict[str, Any]:
+    """Create a PENDING state for a stage attempt; never overwrite an attempt."""
+    path = state_file(directory, stage, attempt)
+    if path.exists():
+        raise StageStateError(f"state already exists: {path}")
+    now = utc_now()
+    document: dict[str, Any] = {
+        "schema": STATE_SCHEMA,
+        "stage": stage,
+        "stage_id": stage_id or stage,
+        "stage_attempt": attempt,
+        "status": PENDING,
+        "created_at": now,
+        "started_at": "",
+        "finished_at": "",
+        "duration_seconds": 0,
+        "commit_sha": commit,
+        "build_id": build_id,
+        "run_id": (ci_environment or {}).get("GITHUB_RUN_ID", ""),
+        "run_attempt": (ci_environment or {}).get("GITHUB_RUN_ATTEMPT", "0"),
+        "runner": " ".join(
+            (ci_environment or {}).get(key, "") for key in ("RUNNER_OS", "RUNNER_ARCH")
+        ).strip(),
+        "ci_environment": ci_environment or {},
+        "evidence_method": "",
+        "evidence_files": [],
+        "error_summary": "",
+        "retry_of": retry_of,
+        "blocked_by": blocked_by,
+        "transitions": [{"from": "", "to": PENDING, "at": now}],
+    }
+    _atomic_write_json(path, document)
+    return document
+
+
+def transition_state(
+    path: Path,
+    target: str,
+    *,
+    method: str = "",
+    evidence: list[str] | None = None,
+    error_summary: str = "",
+    details: str = "",
+    commit: str | None = None,
+    ci_environment: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Apply one validated lifecycle transition and persist it atomically."""
+    document = load_state(path)
+    target = target.strip().upper()
+    if target not in STAGE_STATES:
+        raise StageStateError(f"unknown target state: {target!r}")
+    current = str(document["status"])
+    if target not in LEGAL_TRANSITIONS.get(current, frozenset()):
+        raise StageStateError(f"illegal transition {current} -> {target} in {path}")
+    if target in {PASS, FAIL, BLOCKED, SKIP, NOT_VERIFIED} and not method.strip():
+        raise StageStateError("a terminal transition requires an evidence method")
+    if target in {SKIP, BLOCKED} and not error_summary.strip():
+        raise StageStateError(f"{target} requires a reason in error_summary")
+    now = utc_now()
+    if target == RUNNING:
+        document["started_at"] = now
+    if target in TERMINAL_STATUSES:
+        document["finished_at"] = now
+        started = str(document.get("started_at", ""))
+        if started:
+            try:
+                start_dt = datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+                finish_dt = datetime.strptime(now, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+                document["duration_seconds"] = max(0, int((finish_dt - start_dt).total_seconds()))
+            except ValueError:
+                document["duration_seconds"] = 0
+    document["status"] = target
+    document["transitions"].append({"from": current, "to": target, "at": now})
+    if method:
+        document["evidence_method"] = method
+    if evidence:
+        document["evidence_files"] = [str(item) for item in evidence]
+    if error_summary:
+        document["error_summary"] = error_summary
+    if details:
+        document["details"] = details
+    if commit:
+        document["commit_sha"] = commit
+    if ci_environment:
+        document["ci_environment"] = ci_environment
+        document["run_id"] = ci_environment.get("GITHUB_RUN_ID", "")
+        document["run_attempt"] = ci_environment.get("GITHUB_RUN_ATTEMPT", "0")
+    _atomic_write_json(Path(path), document)
+    return document
+
+
+def latest_state(directory: Path, stage: str) -> tuple[Path, dict[str, Any]] | None:
+    """Return the highest attempt state file for *stage*, if any."""
+    matches: list[tuple[int, Path, dict[str, Any]]] = []
+    for path in state_files(directory):
+        try:
+            document = load_state(path)
+        except StageStateError:
+            continue
+        if document.get("stage") != stage:
+            continue
+        matches.append((int(document["stage_attempt"]), path, document))
+    if not matches:
+        return None
+    _, path, document = max(matches, key=lambda item: item[0])
+    return path, document
+
+
+def stage_start(
+    directory: Path,
+    stage: str,
+    *,
+    commit: str = "",
+    build_id: str = "",
+    ci_environment: dict[str, str] | None = None,
+    stage_id: str | None = None,
+    method: str = "stage command started",
+) -> dict[str, Any]:
+    """PENDING -> RUNNING, creating the first/next attempt when needed."""
+    current = latest_state(directory, stage)
+    if current is None:
+        document = create_state(
+            directory,
+            stage,
+            commit=commit,
+            build_id=build_id,
+            ci_environment=ci_environment,
+            stage_id=stage_id,
+        )
+        path = state_file(directory, stage, int(document["stage_attempt"]))
+        return transition_state(path, RUNNING, method=method, commit=commit)
+    path, document = current
+    status = str(document["status"])
+    if status == PENDING:
+        return transition_state(path, RUNNING, method=method, commit=commit)
+    if status == RUNNING:
+        return document
+    raise StageStateError(f"stage {stage} attempt {document['stage_attempt']} is already {status}")
+
+
+def stage_finish(
+    directory: Path,
+    stage: str,
+    target: str,
+    *,
+    method: str,
+    evidence: list[str] | None = None,
+    error_summary: str = "",
+    details: str = "",
+    commit: str | None = None,
+    ci_environment: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Close the latest running attempt with a terminal state."""
+    current = latest_state(directory, stage)
+    if current is None:
+        raise StageStateError(f"no state file for stage {stage}; call 'start' first")
+    path, document = current
+    if str(document["status"]) != RUNNING:
+        raise StageStateError(f"stage {stage} is {document['status']}, not RUNNING")
+    return transition_state(
+        path,
+        target,
+        method=method,
+        evidence=evidence,
+        error_summary=error_summary,
+        details=details,
+        commit=commit,
+        ci_environment=ci_environment,
     )
-    os.replace(temporary, output)
+
+
+def stage_retry(
+    directory: Path,
+    stage: str,
+    *,
+    reason: str,
+    commit: str = "",
+    build_id: str = "",
+    ci_environment: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Open a NEW attempt after a retryable terminal state; never rewrite history."""
+    current = latest_state(directory, stage)
+    if current is None:
+        raise StageStateError(f"no state file for stage {stage}")
+    path, document = current
+    if str(document["status"]) not in RETRYABLE_STATUSES:
+        raise StageStateError(
+            f"stage {stage} is {document['status']}; only {sorted(RETRYABLE_STATUSES)} can retry"
+        )
+    if not reason.strip():
+        raise StageStateError("a retry requires a reason")
+    return create_state(
+        directory,
+        stage,
+        commit=commit,
+        build_id=build_id,
+        ci_environment=ci_environment,
+        stage_id=str(document.get("stage_id", stage)),
+        attempt=int(document["stage_attempt"]) + 1,
+        retry_of=path.as_posix(),
+        blocked_by=reason,
+    )
+
+
+def state_integrity(directory: Path) -> list[str]:
+    """Audit persisted state files; returns human-readable problems."""
+    problems: list[str] = []
+    files = state_files(directory)
+    by_stage: dict[str, list[dict[str, Any]]] = {}
+    for path in files:
+        try:
+            document = load_state(path)
+        except StageStateError as exc:
+            problems.append(str(exc))
+            continue
+        stage = str(document["stage"])
+        status = str(document["status"])
+        if status in {PENDING, RUNNING}:
+            problems.append(
+                f"{stage} attempt {document['stage_attempt']} never reached a terminal state"
+            )
+        if status in {SKIP, BLOCKED} and not str(document.get("error_summary", "")).strip():
+            problems.append(f"{stage} attempt {document['stage_attempt']} has no reason")
+        by_stage.setdefault(stage, []).append(document)
+    for stage, documents in by_stage.items():
+        ordered = sorted(documents, key=lambda doc: int(doc["stage_attempt"]))
+        for previous, current in zip(ordered, ordered[1:], strict=False):
+            if int(current["stage_attempt"]) != int(previous["stage_attempt"]) + 1:
+                problems.append(f"{stage}: non-contiguous attempt numbers")
+            if str(previous["status"]) not in RETRYABLE_STATUSES:
+                problems.append(
+                    f"{stage}: attempt {current['stage_attempt']} retried a "
+                    f"{previous['status']} attempt"
+                )
+            if not str(current.get("retry_of", "")).strip():
+                problems.append(
+                    f"{stage}: attempt {current['stage_attempt']} has no retry_of evidence"
+                )
+    return problems
 
 
 def write_stage(
@@ -233,6 +567,39 @@ def load_stages(search_dir: Path) -> dict[str, dict[str, Any]]:
         for path in document.get("evidence_files", []):
             if not Path(str(path)).exists():
                 invalid.append(f"missing evidence file: {path}")
+    # Persisted lifecycle states are also stage evidence. Only terminal states
+    # count; PENDING/RUNNING and illegal transition histories are integrity
+    # problems rather than PASS evidence.
+    state_attempts: dict[str, int] = {}
+    for path in state_files(search_dir):
+        try:
+            state = load_state(path)
+        except StageStateError as exc:
+            invalid.append(str(exc))
+            continue
+        stage = str(state.get("stage", ""))
+        status = str(state["status"])
+        if status in {PENDING, RUNNING}:
+            invalid.append(f"{stage}: state file never reached a terminal status")
+            continue
+        attempt = int(state["stage_attempt"])
+        if attempt <= state_attempts.get(stage, 0):
+            continue
+        state_attempts[stage] = attempt
+        stages[stage] = {
+            "stage": stage,
+            "status": status,
+            "evidence_method": str(state.get("evidence_method", "lifecycle state machine")),
+            "evidence": list(state.get("evidence_files", [])),
+            "evidence_files": list(state.get("evidence_files", [])),
+            "error_summary": str(state.get("error_summary", "")),
+            "git_commit": str(state.get("commit_sha", "")),
+            "ci_environment": dict(state.get("ci_environment", {})),
+            "stage_attempt": int(state["stage_attempt"]),
+            "lifecycle_state": status,
+            "evidence_file": str(path),
+        }
+    invalid.extend(state_integrity(search_dir))
     problems = check_lifecycle([document for document in stages.values()])
     invalid.extend(problems)
     stages["stage_evidence_integrity"] = {
@@ -371,6 +738,37 @@ def main(argv: list[str] | None = None) -> int:
     stage_parser.add_argument("--error-summary")
     stage_parser.add_argument("--ci-env", action="append", default=[])
 
+    def add_state_args(parser: argparse.ArgumentParser, *, terminal: bool = False) -> None:
+        parser.add_argument("--dir", type=Path, required=True, help="stage state directory")
+        parser.add_argument("--stage", required=True)
+        parser.add_argument("--attempt", type=int, help="explicit attempt number")
+        parser.add_argument("--commit", default="")
+        parser.add_argument("--build-id", default="")
+        parser.add_argument("--ci-env", action="append", default=[])
+        if terminal:
+            parser.add_argument("--method", required=True, help="evidence method for this outcome")
+            parser.add_argument("--evidence", action="append", default=[])
+            parser.add_argument("--error-summary", default="")
+            parser.add_argument("--details", default="")
+
+    start_parser = subparsers.add_parser("start", help="PENDING -> RUNNING for a stage attempt")
+    add_state_args(start_parser)
+    for terminal_command, label in (
+        ("pass", "RUNNING -> PASS"),
+        ("fail", "RUNNING -> FAIL"),
+        ("skip", "RUNNING -> SKIP"),
+        ("block", "RUNNING -> BLOCKED"),
+    ):
+        terminal_parser = subparsers.add_parser(terminal_command, help=label)
+        add_state_args(terminal_parser, terminal=True)
+    retry_parser = subparsers.add_parser(
+        "retry", help="open a new attempt after a retryable failure"
+    )
+    add_state_args(retry_parser)
+    retry_parser.add_argument("--reason", required=True)
+    report_parser = subparsers.add_parser("state-report", help="audit all persisted stage states")
+    report_parser.add_argument("--dir", type=Path, required=True)
+
     summary_parser = subparsers.add_parser("summary", help="summarise all stage evidence")
     summary_parser.add_argument("--search-dir", type=Path, required=True)
     summary_parser.add_argument("--result", action="append", default=[])
@@ -384,6 +782,56 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "start":
+            document = stage_start(
+                args.dir,
+                args.stage,
+                commit=args.commit,
+                build_id=args.build_id,
+                ci_environment=parse_ci_environment(args.ci_env),
+            )
+            print(json.dumps(document, sort_keys=True))
+            return 0
+        if args.command in {"pass", "fail", "skip", "block"}:
+            target = {"pass": PASS, "fail": FAIL, "skip": SKIP, "block": BLOCKED}[args.command]
+            document = stage_finish(
+                args.dir,
+                args.stage,
+                target,
+                method=args.method,
+                evidence=args.evidence,
+                error_summary=args.error_summary,
+                details=args.details,
+                commit=args.commit or None,
+                ci_environment=parse_ci_environment(args.ci_env),
+            )
+            print(json.dumps(document, sort_keys=True))
+            return 0
+        if args.command == "retry":
+            document = stage_retry(
+                args.dir,
+                args.stage,
+                reason=args.reason,
+                commit=args.commit,
+                build_id=args.build_id,
+                ci_environment=parse_ci_environment(args.ci_env),
+            )
+            print(json.dumps(document, sort_keys=True))
+            return 0
+        if args.command == "state-report":
+            problems = state_integrity(args.dir)
+            print(
+                json.dumps(
+                    {
+                        "state_files": [p.as_posix() for p in state_files(args.dir)],
+                        "problems": problems,
+                        "overall": PASS if not problems else FAIL,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 0 if not problems else 1
         if args.command == "stage":
             lifecycle: dict[str, Any] = {
                 "stage_id": args.stage_id or args.stage,

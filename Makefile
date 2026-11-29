@@ -7,7 +7,8 @@ DIST := dist
 .PHONY: help install-dev lint format format-check typecheck test project-check \
         doc-check build package-check check pre-commit clean \
         build-env-check iso-static-check iso-config-check iso-build iso-clean \
-        iso-validate iso-manifest iso-test iso-runtime-test artifact-bind repro-check
+        iso-validate iso-manifest iso-test iso-runtime-test artifact-bind repro-check \
+        identity-freeze identity-verify ci-stage apt-provenance-verify chinese-e2e
 
 .DEFAULT_GOAL := help
 
@@ -38,8 +39,13 @@ help:
 	@echo "  make iso-manifest     Generate package manifest from a real chroot (DPKG_STATUS=...)"
 	@echo "  make iso-test         QEMU/UEFI boot test (BLOCKED when QEMU/OVMF are absent)"
 	@echo "  make iso-runtime-test Live desktop/Chinese/network probe (RUNTIME_ARGS=...)"
-	@echo "  make artifact-bind    Verify ISO/report/commit association"
+	@echo "  make artifact-bind    Strong fail-closed ISO/identity/CI association"
 	@echo "  make repro-check      Compare two independent ISO builds (REPRO_ARGS=...)"
+	@echo "  make identity-freeze  Freeze source/build identity before a build (BUILD_ID=...)"
+	@echo "  make identity-verify  Re-verify a frozen identity against the current tree"
+	@echo "  make ci-stage         CI lifecycle state machine (CI_STAGE_ARGS=...)"
+	@echo "  make apt-provenance-verify  Read-only S0-S4 evidence integrity audit"
+	@echo "  make chinese-e2e      Real IME E2E probe (CHINESE_E2E_ARGS=...)"
 
 install-dev:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -109,6 +115,21 @@ artifact-bind:
 
 repro-check:
 	$(PYTHON) $(TOOLS)/reproducibility_check.py $(REPRO_ARGS)
+
+identity-freeze:
+	$(PYTHON) $(TOOLS)/build_identity.py freeze --build-id "$(BUILD_ID)" $(IDENTITY_ARGS)
+
+identity-verify:
+	$(PYTHON) $(TOOLS)/build_identity.py verify $(IDENTITY_ARGS)
+
+ci-stage:
+	$(PYTHON) $(TOOLS)/ci_stage_status.py $(CI_STAGE_ARGS)
+
+apt-provenance-verify:
+	$(PYTHON) $(TOOLS)/apt_provenance_verify.py $(PROVENANCE_ARGS)
+
+chinese-e2e:
+	$(PYTHON) $(TOOLS)/chinese_e2e_probe.py $(CHINESE_E2E_ARGS)
 
 pre-commit:
 	$(PYTHON) -m pre_commit run --all-files

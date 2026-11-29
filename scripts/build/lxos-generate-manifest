@@ -9,7 +9,7 @@ usage() {
     cat <<'EOF'
 Usage: lxos-generate-manifest --dpkg-status PATH [--output-dir DIR]
        [--apt-sources-dir DIR] [--apt-log FILE] [--apt-history FILE]
-       [--release-file FILE] [--packages-index FILE] [--deb-sha256 FILE]
+       [--release-file FILE] [--packages-index FILE] [--deb-sha256 FILE] [--identity PATH]
 
 Reads the dpkg status database from the ACTUAL build chroot and writes
 package-manifest.txt and package-manifest.json. Plan package lists are never
@@ -26,6 +26,7 @@ DPKG_STATUS=""
 ROOT="$(lxos_repo_root)"
 OUTPUT_DIR="${ROOT}/build/iso"
 declare -a PROVENANCE_ARGS=()
+IDENTITY=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -37,6 +38,7 @@ while [[ $# -gt 0 ]]; do
         --release-file) PROVENANCE_ARGS+=(--release-file "$2"); shift 2 ;;
         --packages-index) PROVENANCE_ARGS+=(--packages-index "$2"); shift 2 ;;
         --deb-sha256) PROVENANCE_ARGS+=(--deb-sha256 "$2"); shift 2 ;;
+        --identity) IDENTITY="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) lxos_die "unknown option: $1" ;;
     esac
@@ -45,8 +47,13 @@ done
 [[ -n "$DPKG_STATUS" ]] || { usage >&2; lxos_die "--dpkg-status is required"; }
 [[ -s "$DPKG_STATUS" ]] || lxos_die "real dpkg status database not found: ${DPKG_STATUS}"
 
-python3 "${ROOT}/tools/package_manifest.py" \
-    --root "$ROOT" \
-    --dpkg-status "$DPKG_STATUS" \
-    --output-dir "$OUTPUT_DIR" \
+declare -a ARGS=(
+    --root "$ROOT"
+    --dpkg-status "$DPKG_STATUS"
+    --output-dir "$OUTPUT_DIR"
     "${PROVENANCE_ARGS[@]}"
+)
+if [[ -n "$IDENTITY" ]]; then
+    ARGS+=(--identity "$IDENTITY")
+fi
+python3 "${ROOT}/tools/package_manifest.py" "${ARGS[@]}"

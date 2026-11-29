@@ -17,6 +17,11 @@ Options:
   --verbose         verbose live-build configuration
   --with-sudo       Explicitly allow non-interactive sudo for `lb build`
   --force           Overwrite an existing ISO in the output directory
+  --build-id ID     Explicit unique build ID (default: generated at freeze time)
+  --experimental    Diagnostic build from a dirty tree; NEVER releasable
+
+Before any configuration or build step, an immutable build-identity.json is
+frozen from the clean source tree. Every later artifact must agree with it.
 EOF
 }
 
@@ -28,6 +33,8 @@ NO_CACHE=0
 VERBOSE=0
 WITH_SUDO=0
 FORCE=0
+BUILD_ID=""
+EXPERIMENTAL=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -37,6 +44,8 @@ while [[ $# -gt 0 ]]; do
         --verbose) VERBOSE=1; shift ;;
         --with-sudo) WITH_SUDO=1; shift ;;
         --force) FORCE=1; shift ;;
+        --build-id) BUILD_ID="$2"; shift 2 ;;
+        --experimental) EXPERIMENTAL=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; lxos_die "unknown option: $1" ;;
     esac
@@ -65,6 +74,27 @@ log "Version: ${VERSION}"
 log "Git commit: ${COMMIT}"
 log "Output: ${OUTPUT_DIR}"
 
+# P0-1: freeze source/build identity BEFORE configuration or build can mutate
+# anything. A trusted build refuses a dirty tree; experimental builds are
+# explicitly labelled and can never be used as release evidence.
+BUILD_TYPE="trusted"
+[[ "$EXPERIMENTAL" -eq 1 ]] && BUILD_TYPE="experimental"
+[[ -n "$BUILD_ID" ]] || BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-${COMMIT:0:8}-$(printf '%04x' "${RANDOM}")"
+IDENTITY_FILE="${OUTPUT_DIR}/build-identity.json"
+python3 "${ROOT}/tools/build_identity.py" freeze \
+    --root "$ROOT" \
+    --build-id "$BUILD_ID" \
+    --build-type "$BUILD_TYPE" \
+    --output "$IDENTITY_FILE" >>"$LOG"
+FROZEN_COMMIT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "$IDENTITY_FILE")"
+FROZEN_AT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["frozen_at_utc"])' "$IDENTITY_FILE")"
+touch "${OUTPUT_DIR}/.build-start-marker"
+log "Frozen identity: ${IDENTITY_FILE}"
+log "Frozen commit: ${FROZEN_COMMIT} (build type: ${BUILD_TYPE}, frozen at ${FROZEN_AT})"
+if [[ "$BUILD_TYPE" != "trusted" ]]; then
+    log "WARNING: experimental build; artifacts are NOT releasable"
+fi
+
 run "${ROOT}/scripts/build/lxos-check-build-env"
 
 if [[ "$CLEAN" -eq 1 ]]; then
@@ -90,7 +120,8 @@ fi
 BUILT_ISO=""
 while IFS= read -r -d '' candidate; do
     BUILT_ISO="$candidate"
-done < <(find "$LIVE_DIR" -maxdepth 1 -type f -name '*.iso' -printf '%T@ %p\n' 2>/dev/null \
+done < <(find "$LIVE_DIR" -maxdepth 1 -type f -name '*.iso' \
+    -newer "${OUTPUT_DIR}/.build-start-marker" -printf '%T@ %p\n' 2>/dev/null \
     | sort -n | cut -d' ' -f2- | while IFS= read -r line; do printf '%s\0' "$line"; done)
 
 [[ -n "$BUILT_ISO" ]] || lxos_die "lb build 未生成 ISO；构建失败"
@@ -103,8 +134,6 @@ fi
 log "Copying ${BUILT_ISO} -> ${FINAL_ISO}"
 cp -- "$BUILT_ISO" "$FINAL_ISO"
 sha256sum -- "$FINAL_ISO" > "${FINAL_ISO}.sha256"
-
-run "${ROOT}/scripts/build/lxos-generate-build-info" --iso "$FINAL_ISO" --output-dir "$OUTPUT_DIR"
 
 DPKG_STATUS=""
 for candidate in \
@@ -157,9 +186,22 @@ if [[ ${#PROVENANCE_ARGS[@]} -eq 0 ]]; then
     log "WARNING: no APT provenance evidence in chroot; all sources will be 'unknown'"
 fi
 run "${ROOT}/scripts/build/lxos-generate-manifest" \
-    --dpkg-status "$DPKG_STATUS" --output-dir "$OUTPUT_DIR" "${PROVENANCE_ARGS[@]}"
+    --dpkg-status "$DPKG_STATUS" --output-dir "$OUTPUT_DIR" \
+    --identity "$IDENTITY_FILE" "${PROVENANCE_ARGS[@]}"
+
+# Build info is generated AFTER the manifest so its manifest_sha256 and count
+# are real, and from the frozen identity so post-build metadata cannot claim a
+# different commit or dirty state.
+run "${ROOT}/scripts/build/lxos-generate-build-info" \
+    --iso "$FINAL_ISO" --output-dir "$OUTPUT_DIR" \
+    --identity "$IDENTITY_FILE" \
+    --build-id "$BUILD_ID"
 
 run "${ROOT}/scripts/build/lxos-validate-iso" --iso "$FINAL_ISO" --output-dir "$OUTPUT_DIR" --expected-version "$VERSION"
+
+# Fail closed if anything in the source tree changed during the build.
+run python3 "${ROOT}/tools/build_identity.py" verify \
+    --root "$ROOT" --identity "$IDENTITY_FILE" --expected-commit "$FROZEN_COMMIT"
 
 log "BUILD SUCCESS at $(lxos_utc_now)"
 log "ISO: ${FINAL_ISO}"

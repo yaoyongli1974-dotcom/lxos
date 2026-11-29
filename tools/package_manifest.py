@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+import build_identity
 import package_provenance as provenance
 from lxos_meta import (
     ARCHITECTURE,
@@ -166,9 +167,18 @@ def parse_dpkg_status(
 
 
 def write_manifest(
-    packages: list[dict[str, object]], output_dir: Path, root: Path, evidence: dict[str, object]
+    packages: list[dict[str, object]],
+    output_dir: Path,
+    root: Path,
+    evidence: dict[str, object],
+    identity: dict[str, object] | None = None,
 ) -> None:
-    """Write both text and JSON manifests."""
+    """Write both text and JSON manifests.
+
+    When a frozen build identity is supplied, its commit/build-id/config hash
+    are copied into the manifest so artifact binding can cross-check all three
+    documents instead of trusting metadata regenerated after the build.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     txt_lines = ["# LX OS package manifest (from real build chroot)"]
     for item in packages:
@@ -215,6 +225,19 @@ def write_manifest(
         ),
         "package_count": len(packages),
         "packages": packages,
+        **(
+            {
+                "schema_version": 1,
+                "build_id": identity.get("build_id", ""),
+                "source_commit": identity.get("source_commit", ""),
+                "source_dirty": identity.get("source_dirty", "unknown"),
+                "source_tree_hash": identity.get("source_tree_hash", ""),
+                "build_config_hash": identity.get("build_config_hash", ""),
+                "identity_sha256": identity.get("identity_sha256", ""),
+            }
+            if identity is not None
+            else {}
+        ),
     }
     (output_dir / "package-manifest.json").write_text(
         json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -269,10 +292,16 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="sha256sum-style DEB artifact records; repeatable",
     )
+    parser.add_argument(
+        "--identity", type=Path, help="frozen build-identity.json to bind into the manifest"
+    )
     args = parser.parse_args(argv)
 
     try:
         root = args.root or repo_root()
+        identity = None
+        if args.identity is not None:
+            identity = build_identity.load_identity(args.identity)
         evidence = collect_provenance(
             args.apt_sources_dir,
             args.apt_log,
@@ -282,8 +311,8 @@ def main(argv: list[str] | None = None) -> int:
             args.deb_sha256,
         )
         packages = parse_dpkg_status(args.dpkg_status, evidence)
-        write_manifest(packages, args.output_dir, root, evidence)
-    except (MetadataError, ValueError) as exc:
+        write_manifest(packages, args.output_dir, root, evidence, identity)
+    except (MetadataError, ValueError, build_identity.IdentityError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     print(f"Wrote manifest for {len(packages)} packages to {args.output_dir}")

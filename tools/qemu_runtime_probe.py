@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from boot_status import PASS, Record, exit_code
+from boot_status import FAIL, NOT_VERIFIED, PASS, Record, exit_code
 from lxos_meta import read_version, repo_root
 
 LOGIN_USER = "lxos"
@@ -38,6 +38,9 @@ REQUIRED = (
     "chinese_input_environment",
     "network_connectivity",
     "runtime_services",
+    "network_tcp_http",
+    "network_https_tls",
+    "network_recovery",
 )
 
 
@@ -282,9 +285,100 @@ def build_records(output: str, stats: dict[str, object]) -> list[Record]:
             "network_recovery",
             has(r"LINKDOWN_CARRIER=0")
             and has(r"LINKUP_CARRIER=1")
-            and has(r"inet\s+(?:10|172|192)\.")
-            and has(r"deb\.debian\.org"),
-            "QEMU monitor link down/up restored carrier, DHCP address and DNS",
+            and has(r"REIP=(?:10|172|192)\.")
+            and has(r"REDNS=\d+\.\d+\.\d+\.\d+")
+            and has(r"REHTTP=200")
+            and has(r"REHTTPS=200"),
+            "link down/UP carrier transition followed by post-recovery IP, DNS, "
+            "HTTP 200 and HTTPS 200 (RE* markers)",
+        ),
+    ]
+
+
+def classify_failures(output: str) -> list[Record]:
+    """Classify observed network failures without inventing success.
+
+    These records are diagnostic: they explain *why* a required check did not
+    pass, but they are deliberately not part of REQUIRED so a missing marker
+    can never turn into a PASS.
+    """
+
+    def marker(name: str) -> str:
+        # Only real output lines count: echoed shell commands also contain
+        # strings like `REHTTP=%{http_code}`, which must never be read as a
+        # result. Strip terminal control codes per line so bracketed-paste
+        # prefixes cannot hide a genuine marker.
+        for line in output.splitlines():
+            clean = _ANSI_RE.sub("", line).strip()
+            match = re.match(rf"{re.escape(name)}=(\S*)", clean)
+            if match and match.group(1) and not match.group(1).startswith("%"):
+                return match.group(1)
+        return ""
+
+    down_dns, down_http, down_https = (marker("DOWNDNS"), marker("DOWNHTTP"), marker("DOWNHTTPS"))
+    re_ip, re_dns, re_http, re_https = (
+        marker("REIP"),
+        marker("REDNS"),
+        marker("REHTTP"),
+        marker("REHTTPS"),
+    )
+    _link_down, link_up = marker("LINKDOWN_CARRIER"), marker("LINKUP_CARRIER")
+    route = re.search(r"default via\s+\d+\.\d+\.\d+\.\d+", output) is not None
+
+    def outcome(name: str, ok: bool, failed: bool, detail: str) -> Record:
+        status = PASS if ok else FAIL if failed else NOT_VERIFIED
+        return Record(
+            name, status, detail if status != "NOT_VERIFIED" else detail + "; inconclusive"
+        )
+
+    return [
+        outcome(
+            "network_dhcp_failure",
+            bool(re_ip.startswith(("10.", "172.", "192."))),
+            link_up == "1" and not re_ip,
+            "post-recovery DHCP address",
+        ),
+        outcome(
+            "network_route_failure",
+            route,
+            link_up == "1" and not route,
+            "default route in live session",
+        ),
+        outcome(
+            "network_dns_failure",
+            bool(re_dns),
+            bool(down_dns) is False and not re_dns,
+            "post-recovery DNS resolution (REDNS)",
+        ),
+        outcome(
+            "network_tcp_failure",
+            re_http == "200",
+            down_http not in {"", "200"} and re_http == "000",
+            "post-recovery HTTP (REHTTP)",
+        ),
+        outcome(
+            "network_tls_failure",
+            re_https == "200",
+            down_https not in {"", "200"} and re_https in {"000", ""},
+            "post-recovery HTTPS/TLS (REHTTPS)",
+        ),
+        outcome(
+            "network_http_failure",
+            re_http == "200",
+            re_http != "200" and bool(re_http or down_http),
+            "post-recovery HTTP status",
+        ),
+        outcome(
+            "network_recovery_timeout",
+            link_up == "1" and bool(re_ip),
+            link_up == "1" and not re_ip,
+            "link restored and address reacquired",
+        ),
+        outcome(
+            "external_network_blocked",
+            re_http == "200" or re_https == "200",
+            not re_dns and re_http in {"", "000"} and re_https in {"", "000"},
+            "external Debian host reachable after recovery",
         ),
     ]
 
@@ -395,17 +489,32 @@ def main(argv: list[str] | None = None) -> int:
         nic = match.group(1)
         monitor_command(monitor, f"set_link {nic} off")
         time.sleep(2)
-        session.send("printf 'LINKDOWN_CARRIER=%s\\n' \"$(cat /sys/class/net/ens3/carrier)\"")
-        time.sleep(1)
-        monitor_command(monitor, f"set_link {nic} on")
-        time.sleep(8)
+        # Prove that the network is really down before restoring it; otherwise
+        # a later success could be mistaken for recovery.
         for cmd in (
-            "printf 'LINKUP_CARRIER=%s\\n' \"$(cat /sys/class/net/ens3/carrier)\"",
-            "ip -4 addr show scope global",
-            "getent hosts deb.debian.org",
+            "printf 'LINKDOWN_CARRIER=%s\\n' \"$(cat /sys/class/net/ens3/carrier)\"",
+            "printf 'DOWNDNS=%s\\n' \"$(getent hosts deb.debian.org | head -n 1)\"",
+            "curl -sS -o /dev/null -w 'DOWNHTTP=%{http_code}\\n' --max-time 4 http://deb.debian.org/",
+            "curl -sS -o /dev/null -w 'DOWNHTTPS=%{http_code}\\n' --max-time 4 https://deb.debian.org/",
         ):
             session.send(cmd)
             time.sleep(0.25)
+        time.sleep(5)
+        monitor_command(monitor, f"set_link {nic} on")
+        time.sleep(8)
+        # Post-recovery evidence uses distinct RE* markers so it can never be
+        # confused with the pre-outage probe above.
+        for cmd in (
+            "printf 'LINKUP_CARRIER=%s\\n' \"$(cat /sys/class/net/ens3/carrier)\"",
+            "printf 'REIP=%s\\n' \"$(ip -4 addr show scope global "
+            "| awk '/inet /{print $2; exit}')\"",
+            "printf 'REDNS=%s\\n' \"$(getent ahostsv4 deb.debian.org | awk 'NR==1{print $1}')\"",
+            "curl -sS -o /dev/null -w 'REHTTP=%{http_code}\\n' --max-time 12 http://deb.debian.org/",
+            "curl -sS -o /dev/null -w 'REHTTPS=%{http_code}\\n' --max-time 12 https://deb.debian.org/",
+        ):
+            session.send(cmd)
+            time.sleep(0.25)
+        time.sleep(16)
         session.send(f"echo {END}")
         # First END is the echoed input; the second is the command's real
         # output and proves every queued command (HTTPS, link recovery) ran.
@@ -416,7 +525,8 @@ def main(argv: list[str] | None = None) -> int:
         stats = screenshot_stats(screenshot)
         if not captured:
             stats = {"valid": False, "reason": "monitor screendump failed"}
-        records = build_records(session_output(session.text()), stats)
+        captured_output = session_output(session.text())
+        records = [*build_records(captured_output, stats), *classify_failures(captured_output)]
         document = write_report(
             output_dir / "runtime-evidence.json",
             args.iso,

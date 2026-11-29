@@ -93,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--commit", help="commit bound to the ISO (default: current HEAD)")
     parser.add_argument("--manifest", type=Path, help="package manifest to hash and bind")
     parser.add_argument(
+        "--identity", type=Path, help="frozen build-identity.json (commit/dirty come from it)"
+    )
+    parser.add_argument(
         "--ci-env",
         action="append",
         default=[],
@@ -103,6 +106,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         root = args.root or repo_root()
+        frozen = None
+        if args.identity is not None:
+            import build_identity
+
+            frozen = build_identity.load_identity(args.identity)
         if args.strong:
             document = strong_build_info_document(
                 root,
@@ -114,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
                 live_build_version=args.live_build_version,
                 ci_environment=parse_environment_values(args.ci_env),
                 manifest_path=args.manifest,
+                identity=frozen,
             )
         else:
             document = build_info_document(
@@ -173,14 +182,34 @@ def strong_build_info_document(
     live_build_version: str,
     ci_environment: dict[str, str] | None = None,
     manifest_path: Path | None = None,
+    identity: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build a strong identity document for P2 artifact binding.
 
     Every field is computed from a real file, git state, or explicit CI input.
     Missing CI inputs are represented as empty strings rather than invented
     values, and local builds are labelled as such.
+
+    When a frozen ``identity`` is supplied, commit and dirty state come from
+    that immutable record rather than from the live checkout.  This closes the
+    LXOS-006 P0 hole where build-info was regenerated after the ISO with a
+    different commit and a dirty worktree yet still reported PASS.
     """
     ci = ci_environment or {}
+    if identity is not None:
+        frozen_commit = identity.get("source_commit")
+        frozen_build_id = identity.get("build_id")
+        if not isinstance(frozen_commit, str) or not frozen_commit:
+            raise MetadataError("frozen identity has no source_commit")
+        if commit and commit != frozen_commit:
+            raise MetadataError(
+                f"commit {commit!r} disagrees with frozen identity commit {frozen_commit!r}"
+            )
+        if frozen_build_id and build_id != frozen_build_id:
+            raise MetadataError(
+                f"build_id {build_id!r} disagrees with frozen identity {frozen_build_id!r}"
+            )
+        commit = frozen_commit
     iso_hash = sha256_file(iso)
     manifest_hash = sha256_file(manifest_path) if manifest_path and manifest_path.is_file() else ""
     manifest_count = 0
@@ -207,15 +236,22 @@ def strong_build_info_document(
         live_build_version=live_build_version,
         timestamp_utc=timestamp,
     )
+    dirty = read_dirty_status(root)
+    build_type = "ci" if provider != "local" else "local"
+    if identity is not None:
+        frozen_dirty = identity.get("source_dirty")
+        dirty = "clean" if frozen_dirty is False else "dirty" if frozen_dirty is True else "unknown"
+        document["git_commit"] = frozen_commit
+        build_type = str(identity.get("build_type", build_type))
     document.update(
         {
             "project": LXOS_PRODUCT,
             "commit_sha": commit,
             "commit_short_sha": commit[:8],
-            "commit_dirty": read_dirty_status(root),
+            "commit_dirty": dirty,
             "build_time_utc": timestamp,
             "build_environment": build_environment,
-            "build_type": "ci" if provider != "local" else "local",
+            "build_type": build_type,
             "iso_sha256": iso_hash,
             "manifest_sha256": manifest_hash,
             "manifest_package_count": manifest_count,
@@ -230,6 +266,19 @@ def strong_build_info_document(
             "ci_repository": ci.get("GITHUB_REPOSITORY", ""),
         }
     )
+    if identity is not None:
+        document.update(
+            {
+                "source_commit": frozen_commit,
+                "source_dirty": frozen_dirty,
+                "source_tree_hash": identity.get("source_tree_hash", ""),
+                "build_config_hash": identity.get("build_config_hash", ""),
+                "source_date_epoch": identity.get("source_date_epoch", 0),
+                "frozen_at_utc": identity.get("frozen_at_utc", ""),
+                "identity_sha256": identity.get("identity_sha256", ""),
+                "ci_runner": identity.get("ci_runner", ""),
+            }
+        )
     return document
 
 
