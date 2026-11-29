@@ -27,7 +27,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
 验证：
 
 ```sh
-lb version
+lb --version
 debootstrap --version
 xorriso --version
 mksquashfs -version

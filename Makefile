@@ -7,7 +7,7 @@ DIST := dist
 .PHONY: help install-dev lint format format-check typecheck test project-check \
         doc-check build package-check check pre-commit clean \
         build-env-check iso-static-check iso-config-check iso-build iso-clean \
-        iso-validate iso-manifest iso-test
+        iso-validate iso-manifest iso-test iso-runtime-test artifact-bind
 
 .DEFAULT_GOAL := help
 
@@ -37,6 +37,8 @@ help:
 	@echo "  make iso-validate     Validate an existing ISO and its metadata"
 	@echo "  make iso-manifest     Generate package manifest from a real chroot (DPKG_STATUS=...)"
 	@echo "  make iso-test         QEMU/UEFI boot test (BLOCKED when QEMU/OVMF are absent)"
+	@echo "  make iso-runtime-test Live desktop/Chinese/network probe (RUNTIME_ARGS=...)"
+	@echo "  make artifact-bind    Verify ISO/report/commit association"
 
 install-dev:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -97,6 +99,12 @@ iso-manifest:
 
 iso-test:
 	./scripts/test/lxos-test-iso
+
+iso-runtime-test:
+	$(PYTHON) $(TOOLS)/qemu_runtime_probe.py $(RUNTIME_ARGS)
+
+artifact-bind:
+	$(PYTHON) $(TOOLS)/artifact_binding.py
 
 pre-commit:
 	$(PYTHON) -m pre_commit run --all-files

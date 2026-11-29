@@ -10,7 +10,7 @@
 | Branch | `main` |
 | Baseline Commit | `5a2b1c7bd670c4ed586ef07de12ab332a4bc0218` |
 | Baseline Short | `5a2b1c7` |
-| Working Tree | 存在整改产生的修改与新增文件；未提交、未推送、未打 Tag、未发布 Release |
+| Working Tree | 本轮结束时存在整改文件；随后已提交并推送为 `6944cd9...`，未打 Tag、未发布 Release |
 | Build Date / Report Time | 初始审计 `2026-11-29T13:22:11Z`；真实构建/启动实测补充 `2026-11-29T15:27:05Z` |
 | Environment | Debian 13 trixie 13.8，x86_64，user `yao`，Python 3.13.5（`.venv`） |
 | Architecture | amd64 |
@@ -86,7 +86,7 @@ P0 代码缺陷已全部修复，并在真实构建、真实 ISO 结构验证和
 | ISO 结构验证 | **PASS**：`build/iso/validation-report.json` 全部关键项 PASS，xorriso 真实列出 296 文件，SquashFS 超级块与 `/etc/lxos-release` 身份 PASS，包清单 981 包 |
 | QEMU 进程启动 | PASS（独立证据，不冒充启动） |
 | UEFI 固件启动 | PASS（串口 `BdsDxe: loading Boot0001 "UEFI QEMU DVD-ROM..."`) |
-| 引导程序启动 | PASS（串口 `GNU GRUB version 2.12-9+deb13u1`） |
+| 引导程序启动 | PASS（串口 `GNU GRUB version 2.12-9+deb13u4`） |
 | Linux 内核启动 | PASS（`Linux version 6.12.118+deb13-amd64`） |
 | Live 系统启动 | PASS（`lxos-live login:` 登录提示） |
 
@@ -100,7 +100,7 @@ P0 代码缺陷已全部修复，并在真实构建、真实 ISO 结构验证和
 |---|---|
 | `make project-check doc-check` | PASS |
 | `make typecheck` | PASS（mypy strict） |
-| `make test` | 101 passed, 2 skipped（集成测试因缺 lb 跳过） |
+| `make test` | 104 passed（依赖安装后集成测试不再跳过）；首轮 101 passed, 2 skipped 为历史记录 |
 | `make build package-check` | PASS（wheel + sdist） |
 | `ruff check src tests tools` | PASS |
 | `ruff format --check` | PASS |
@@ -133,5 +133,5 @@ P0 代码缺陷已全部修复，并在真实构建、真实 ISO 结构验证和
 
 真实 ISO 构建、结构验证与 QEMU 五阶段启动均已完成；剩余风险见
 [08-UNRESOLVED-ISSUES.md](./08-UNRESOLVED-ISSUES.md) 与 [09-RELEASE-READINESS.md](./09-RELEASE-READINESS.md)：
-交互式桌面/中文输入法/网络会话尚未取证，GitHub Actions 尚未真实运行，且本工作树尚未提交或推送。
+交互式桌面/中文输入法/网络会话在 LXOS-004 已补取证；GitHub Actions 仍未真实运行。整改随后已提交并推送为 `6944cd9...`。
 本项目技术验收为 PASS，但发布正式 ISO 前仍需完成这些剩余项。

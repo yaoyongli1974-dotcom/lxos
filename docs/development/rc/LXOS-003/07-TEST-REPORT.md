@@ -22,7 +22,7 @@
 | `ruff format --check` | PASS（32 个文件已格式化） |
 | `make PYTHON=.venv/bin/python check` | PASS（`GATE_RC=0`，完整日志见 `build/test/reports/final-quality-gate.log`） |
 
-首轮整改时为 101 passed、2 skipped（集成测试因缺 `lb` 按设计跳过，状态 SKIPPED 而非 PASS）；
+首轮整改时为 101 passed、2 skipped（集成测试因缺 `lb` 按设计跳过，状态 SKIPPED 而非 PASS）；依赖安装后的最终门禁为 104 passed、0 skipped；
 安装构建依赖并修复后，集成测试不再跳过，最终为 104 passed。
 
 ## 3. 本轮新增/扩展测试

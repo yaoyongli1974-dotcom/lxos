@@ -21,7 +21,7 @@ QEMU/UEFI 五阶段启动全部 PASS。它**不表示**交互式桌面/中文会
 | 软件包来源证据模型与兼容接口 | PASS（代码、测试与真实 manifest） |
 | 静态配置与真实配置分离 | PASS（安装依赖后真实 `lb config` PASS） |
 | CI 阶段证据与产物门控 | PASS（代码与本地结构测试；Actions 尚未运行） |
-| 自动化质量门禁 | PASS（101 passed, 2 skipped；ruff/mypy/build/package-check 均通过） |
+| 自动化质量门禁 | PASS（最终 104 passed；ruff/mypy/build/package-check 均通过） |
 | 验收报告 Commit 与状态一致性 | PASS |
 | 真实 ISO 构建与 SHA256 | PASS（1137246208 字节，`f8e9754d…75 2`） |
 | ISO 关键结构 + SquashFS 超级块/身份 | PASS（`build/iso/validation-report.json`） |
@@ -35,7 +35,7 @@ QEMU/UEFI 五阶段启动全部 PASS。它**不表示**交互式桌面/中文会
 | 中文输入法运行时取证 | NOT VERIFIED | 无法证明 Fcitx5/拼音可用 |
 | 网络运行时取证 | NOT VERIFIED | 无法证明 NetworkManager 可用 |
 | 真实 GitHub Actions run 记录 | NOT VERIFIED | 工作流仅完成静态结构测试，未在 Actions 运行 |
-| 代码提交与推送 | NOT DONE | 当前工作树未提交；无正式发布产物 |
+| 代码提交与推送 | DONE | 已提交并推送 `6944cd9...`；无 Tag/Release |
 
 ## 4. 发布前验收清单
 
@@ -52,7 +52,7 @@ QEMU/UEFI 五阶段启动全部 PASS。它**不表示**交互式桌面/中文会
 |---|---|---|
 | 交互式运行时未验证 | 中 | 桌面/中文/网络需要人工或 VNC 证据，脚本不能凭 ISO 内容推断 |
 | CI 未真实运行 | 中 | 工作流已静态检查，但依赖版本与 runner 行为需在 Actions 验证 |
-| 工作树未提交 | 低 | 当前 PASS 基于本地未提交改动；提交前不得视为已发布 |
+| 报告与提交同步 | 低 | LXOS-003 PASS 后已提交推送；LXOS-004 变更需再次同步 |
 | 产物可复现性 | 低 | 最终 ISO 由 live-build 产物加确定性引导补丁构成，config 已包含对应补丁以保证复现 |
 | 报告证据滞后 | 低 | 后续任何重建都必须同步更新 ISO 哈希、manifest、验证与启动报告 |
 

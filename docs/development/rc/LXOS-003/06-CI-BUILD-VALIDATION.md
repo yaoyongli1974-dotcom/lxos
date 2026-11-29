@@ -71,7 +71,7 @@ final_status 优先级、summary/markdown、参数校验与 CLI 退出码。
 | 表述 | 本轮真实状态 |
 |---|---|
 | `YAML_VALID` | 本地语法校验通过 |
-| `JOB_STARTED` | NOT VERIFIED（未推送、未触发 Actions） |
+| `JOB_STARTED` | NOT VERIFIED（已推送代码，但未触发 Actions） |
 | `BUILD_PASS` | 本地 PASS；Actions NOT VERIFIED |
 | `ISO_VALID` | 本地 PASS；Actions NOT VERIFIED |
 | `QEMU_PASS` | 本地 PASS；Actions NOT VERIFIED |

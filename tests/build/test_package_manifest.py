@@ -121,13 +121,25 @@ def test_manifest_records_official_download_evidence(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     document = json.loads((output_dir / "package-manifest.json").read_text(encoding="utf-8"))
     items = {item["package"]: item for item in document["packages"]}
-    assert items["systemd"]["source"]["status"] == "verified"
+    assert items["systemd"]["source"]["status"] == "download_observed"
+    assert items["systemd"]["source"]["evidence_level"] == "S1"
     assert items["fcitx5"]["source"]["status"] == "unknown"
     assert document["provenance_summary"] == {
-        "verified": 1,
-        "unknown": 1,
+        "verified": 0,
+        "signature_verified": 0,
+        "repository_attributed": 0,
+        "download_observed": 1,
         "configured": 0,
         "local": 0,
         "third_party": 0,
         "mixed": 0,
+        "conflict": 0,
+        "unknown": 1,
+    }
+    assert document["provenance_level_summary"] == {
+        "S0": 1,
+        "S1": 1,
+        "S2": 0,
+        "S3": 0,
+        "S4": 0,
     }

@@ -119,3 +119,41 @@ def test_cli_summary_writes_json(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(summary.read_text(encoding="utf-8"))["final_status"] == PASS
+
+
+def test_malformed_stage_file_is_a_failure(tmp_path: Path) -> None:
+    (tmp_path / "stage-a.json").write_text("{not json", encoding="utf-8")
+    stages = cs.load_stages(tmp_path)
+    assert stages["stage_evidence_integrity"]["status"] == FAIL
+    assert stages["stage_evidence_integrity"]["evidence"]
+
+
+def test_commit_mismatch_never_passes(tmp_path: Path) -> None:
+    output = tmp_path / "stage-a.json"
+    cs.write_stage("a", PASS, "m", output, commit="deadbeef")
+    stages = cs.load_stages(tmp_path)
+    assert cs.stage_status("a", stages, {}, expected_commit="cafebabe") == FAIL
+
+
+def test_cli_summary_nonpass_exits_nonzero(tmp_path: Path) -> None:
+    stage = tmp_path / "stage-a.json"
+    cs.write_stage("a", NOT_VERIFIED, "m", stage)
+    summary = tmp_path / "summary.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "summary",
+            "--search-dir",
+            str(tmp_path),
+            "--required",
+            "a",
+            "--output",
+            str(summary),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    assert json.loads(summary.read_text(encoding="utf-8"))["final_status"] == cs.CONDITIONAL

@@ -16,11 +16,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -43,12 +44,12 @@ RUNTIME_ITEMS = (
 )
 
 # Candidate paths are lowercase and matched as prefixes of the real xorriso
-# listing. Only the EFI boot image may also satisfy the EFI bootloader check,
-# because Debian live-build installs the GRUB image as bootx64.efi.
+# listing. File existence and El Torito bootability are deliberately separate:
+# an efi.img file on the ISO is not proof that the firmware can boot it.
 FILE_CHECKS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     (
         "EFI boot image",
-        ("efi/boot/bootx64.efi", "efi/boot/bootia32.efi", "efi/boot/bootaa64.efi"),
+        ("boot/grub/efi.img", "efi/boot/efi.img", "isolinux/efi.img"),
         True,
     ),
     (
@@ -79,6 +80,13 @@ FILE_CHECKS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
 # because a UEFI-only build is a valid configuration.
 REQUIRED_FILE_CHECKS = tuple(name for name, _, required in FILE_CHECKS if required)
 
+EL_TORITO_CHECKS = (
+    "El Torito catalog",
+    "BIOS El Torito entry",
+    "UEFI El Torito entry",
+    "EFI architecture",
+)
+
 # Only these checks decide the overall result. Runtime items stay NOT_TESTED
 # and optional BIOS/SquashFS-detail checks must not turn a valid ISO into SKIP.
 DECISIVE_CHECKS = (
@@ -89,6 +97,7 @@ DECISIVE_CHECKS = (
     "xorriso available",
     "ISO filesystem listing",
     *REQUIRED_FILE_CHECKS,
+    *EL_TORITO_CHECKS,
     "Build Info",
     "Package Manifest",
 )
@@ -158,6 +167,152 @@ def list_iso_files(iso_path: Path, xorriso: str) -> list[str]:
     return sorted(paths)
 
 
+@dataclass(frozen=True)
+class ElToritoEntry:
+    """One boot entry from the real ISO9660 El Torito catalog."""
+
+    index: int
+    platform: str
+    bootable: bool
+    media: str
+    image_path: str
+
+
+def read_eltorito(iso_path: Path, xorriso: str) -> dict[str, object]:
+    """Read the real El Torito catalog with ``xorriso -report_el_torito plain``.
+
+    The ``plain`` report exits 0. The ``as_mkisofs`` form exits 32 on some
+    images because it tries to reproduce an Apple Partition Map, so it is not
+    used as decisive evidence.
+    """
+    try:
+        result = subprocess.run(
+            [xorriso, "-indev", str(iso_path.resolve()), "-report_el_torito", "plain"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=180,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise IsoToolError(f"xorriso El Torito report failed: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        last = detail[-1] if detail else "no output"
+        raise IsoToolError(f"xorriso El Torito report exited {result.returncode}: {last}")
+
+    catalog = ""
+    catalog_path = ""
+    images: dict[int, str] = {}
+    boot_lines: list[tuple[int, str, bool, str]] = []
+    for raw in result.stdout.splitlines():
+        line = raw.strip()
+        catalog_match = re.match(r"El Torito catalog\s*:\s*(\d+)\s+(\d+)", line)
+        if catalog_match:
+            catalog = f"block {catalog_match.group(1)} entries {catalog_match.group(2)}"
+            continue
+        path_match = re.match(r"El Torito cat path\s*:\s*(\S+)", line)
+        if path_match:
+            catalog_path = path_match.group(1)
+            continue
+        image_match = re.match(r"El Torito img path\s*:\s*(\d+)\s+(\S+)", line)
+        if image_match:
+            images[int(image_match.group(1))] = image_match.group(2).lstrip("/")
+            continue
+        boot_match = re.match(
+            r"El Torito boot img\s*:\s*(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", line
+        )
+        if boot_match:
+            boot_lines.append(
+                (
+                    int(boot_match.group(1)),
+                    boot_match.group(2).upper(),
+                    boot_match.group(3).lower() == "y",
+                    boot_match.group(4),
+                )
+            )
+    entries = [
+        ElToritoEntry(
+            index=index,
+            platform=platform,
+            bootable=bootable,
+            media=media,
+            image_path=images.get(index, ""),
+        )
+        for index, platform, bootable, media in boot_lines
+    ]
+    return {
+        "catalog": catalog,
+        "catalog_path": catalog_path,
+        "entries": [asdict(item) for item in entries],
+        "raw": result.stdout.strip(),
+    }
+
+
+def check_eltorito(
+    report: dict[str, object], matched: dict[str, str | None]
+) -> dict[str, tuple[str, str]]:
+    """Turn El Torito evidence into independent, auditable check results."""
+    catalog = str(report.get("catalog", ""))
+    catalog_path = str(report.get("catalog_path", ""))
+    raw_entries = cast("list[dict[str, object]]", report.get("entries", []))
+    entries = [
+        ElToritoEntry(
+            index=int(str(item.get("index", 0))),
+            platform=str(item.get("platform", "")),
+            bootable=bool(item.get("bootable", False)),
+            media=str(item.get("media", "")),
+            image_path=str(item.get("image_path", "")),
+        )
+        for item in raw_entries
+    ]
+
+    def result(status: str, detail: str) -> tuple[str, str]:
+        return status, detail
+
+    checks: dict[str, tuple[str, str]] = {}
+    checks["El Torito catalog"] = (
+        result(PASS, f"catalog {catalog}; path={catalog_path}")
+        if catalog
+        else result(FAIL, "no El Torito catalog entry in xorriso report")
+    )
+
+    bios = [item for item in entries if item.platform == "BIOS" and item.bootable]
+    bios_image = (matched.get("BIOS bootloader") or "").lower()
+    if bios and bios_image and any(item.image_path.lower() == bios_image for item in bios):
+        checks["BIOS El Torito entry"] = result(
+            PASS, f"bootable BIOS entry #{bios[0].index} -> /{bios[0].image_path}"
+        )
+    elif bios:
+        checks["BIOS El Torito entry"] = result(
+            FAIL,
+            f"BIOS entry exists but does not match a real bootloader file: /{bios[0].image_path}",
+        )
+    else:
+        checks["BIOS El Torito entry"] = result(FAIL, "no bootable BIOS El Torito entry")
+
+    uefi = [item for item in entries if item.platform == "UEFI" and item.bootable]
+    uefi_image = (matched.get("EFI boot image") or "").lower()
+    if uefi and uefi_image and any(item.image_path.lower() == uefi_image for item in uefi):
+        checks["UEFI El Torito entry"] = result(
+            PASS, f"bootable UEFI entry #{uefi[0].index} -> /{uefi[0].image_path}"
+        )
+    elif uefi:
+        checks["UEFI El Torito entry"] = result(
+            FAIL, f"UEFI entry exists but image is missing from ISO list: /{uefi[0].image_path}"
+        )
+    else:
+        checks["UEFI El Torito entry"] = result(FAIL, "no bootable UEFI El Torito entry")
+
+    boot_loader = matched.get("EFI bootloader") or ""
+    if ARCHITECTURE == "amd64" and re.search(r"x64", boot_loader.lower()):
+        checks["EFI architecture"] = result(PASS, f"x86_64 UEFI bootloader /{boot_loader}")
+    else:
+        checks["EFI architecture"] = result(
+            FAIL, f"no x86_64 UEFI bootloader for architecture {ARCHITECTURE}"
+        )
+    return checks
+
+
 def match_checks(paths: list[str]) -> dict[str, str | None]:
     """Match each independent check to a unique real file path."""
     lowered = [(path.lower(), path) for path in paths]
@@ -169,11 +324,9 @@ def match_checks(paths: list[str]) -> dict[str, str | None]:
             for lower, original in lowered:
                 if not lower.startswith(candidate):
                     continue
-                # The EFI boot image may itself be GRUB (Debian live-build
-                # installs grubx64.efi as bootx64.efi). Reusing that one real
-                # file for both EFI checks is legitimate; no other check may
-                # reuse a path.
-                if original in used and name != "EFI bootloader":
+                # Every independent file check must resolve to a distinct real
+                # path; El Torito bootability is verified separately below.
+                if original in used:
                     continue
                 hit = original
                 break
@@ -329,21 +482,22 @@ def validate(
     """Run all structural checks and return a report document."""
     report = Report()
     required = DECISIVE_CHECKS
+    boot_structure: dict[str, object] = {}
 
     if not iso_path.is_file():
         report.add("ISO exists", FAIL, f"not found: {iso_path}")
-        return _document(report, iso_path, "", "", required)
+        return _document(report, iso_path, "", "", required, boot_structure)
     size = iso_path.stat().st_size
     if size <= 0:
         report.add("ISO exists", FAIL, "file is empty")
-        return _document(report, iso_path, "", "", required)
+        return _document(report, iso_path, "", "", required, boot_structure)
     report.add("ISO exists", PASS, f"{size} bytes")
 
     try:
         digest = sha256_file(iso_path)
     except OSError as exc:
         report.add("SHA256", FAIL, f"cannot read ISO: {exc}")
-        return _document(report, iso_path, "", "", required)
+        return _document(report, iso_path, "", "", required, boot_structure)
     report.add("SHA256", PASS, digest)
 
     is_iso, volume_id = iso_header(iso_path)
@@ -365,6 +519,8 @@ def validate(
         )
         for name, _, _ in FILE_CHECKS:
             report.add(name, BLOCKED, "no xorriso file listing; raw markers are not evidence")
+        for name in EL_TORITO_CHECKS:
+            report.add(name, BLOCKED, "no xorriso El Torito report")
         report.add("SquashFS superblock", NOT_TESTED, "requires xorriso and unsquashfs extraction")
         report.add("System identity in SquashFS", NOT_TESTED, "requires extracted SquashFS")
     else:
@@ -374,6 +530,8 @@ def validate(
         except IsoToolError as exc:
             report.add("ISO filesystem listing", FAIL, str(exc))
             for name, _, _ in FILE_CHECKS:
+                report.add(name, FAIL, "ISO filesystem listing unavailable")
+            for name in EL_TORITO_CHECKS:
                 report.add(name, FAIL, "ISO filesystem listing unavailable")
             report.add("SquashFS superblock", NOT_TESTED, "no reliable SquashFS file")
             report.add("System identity in SquashFS", NOT_TESTED, "no reliable SquashFS file")
@@ -388,6 +546,15 @@ def validate(
                     report.add(name, FAIL, "no matching file in xorriso listing")
                 else:
                     report.add(name, SKIP, "optional in this build configuration")
+
+            try:
+                boot_structure = read_eltorito(iso_path, tool)
+            except IsoToolError as exc:
+                for name in EL_TORITO_CHECKS:
+                    report.add(name, FAIL, str(exc))
+            else:
+                for name, (status, detail) in check_eltorito(boot_structure, matched).items():
+                    report.add(name, status, detail)
 
             squashfs_path = matched.get("SquashFS")
             if check_squashfs and squashfs_path:
@@ -434,7 +601,7 @@ def validate(
     for item in RUNTIME_ITEMS:
         report.add(item, NOT_TESTED, "requires QEMU/hardware run; not provable from ISO alone")
 
-    return _document(report, iso_path, digest, volume_id, required)
+    return _document(report, iso_path, digest, volume_id, required, boot_structure)
 
 
 def _document(
@@ -443,6 +610,7 @@ def _document(
     digest: str,
     volume_id: str,
     required: tuple[str, ...] = (),
+    boot_structure: dict[str, object] | None = None,
 ) -> dict[str, object]:
     return {
         "iso": str(iso_path),
@@ -450,7 +618,10 @@ def _document(
         "sha256": digest,
         "volume_id": volume_id,
         "architecture": ARCHITECTURE,
-        "evidence_method": "xorriso ISO9660 file listing (raw byte markers are not evidence)",
+        "evidence_method": (
+            "xorriso ISO9660 file listing + El Torito catalog (raw byte markers are not evidence)"
+        ),
+        "boot_structure": boot_structure or {},
         "required_checks": list(required),
         "checks": report.checks,
         "overall": report.overall(required),

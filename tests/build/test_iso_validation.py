@@ -28,6 +28,7 @@ RAW_MARKERS = (
 FULL_LISTING = (
     "/EFI/BOOT/BOOTX64.EFI",
     "/EFI/DEBIAN/GRUBX64.EFI",
+    "/boot/grub/efi.img",
     "/boot/grub/grub.cfg",
     "/isolinux/live.cfg",
     "/live/vmlinuz-6.1.0",
@@ -57,6 +58,16 @@ def write_metadata(output_dir: Path) -> None:
     )
 
 
+ELTORITO_REPORT = """\
+El Torito catalog : 555123 1
+El Torito cat path : /isolinux/boot.cat
+El Torito boot img : 1 BIOS y none 0x0000 0x00 4 404
+El Torito boot img : 2 UEFI y none 0x0000 0x00 1280 84
+El Torito img path : 1 /isolinux/isolinux.bin
+El Torito img path : 2 /boot/grub/efi.img
+"""
+
+
 def make_fake_xorriso(
     path: Path, listing: tuple[str, ...] = FULL_LISTING, *, fail: bool = False
 ) -> Path:
@@ -69,7 +80,10 @@ def make_fake_xorriso(
         "while [ $# -gt 0 ]; do\n"
         '    case "$1" in\n'
         "        -find) printf '%b\\n' " + json.dumps(lines) + "; exit 0 ;;\n"
-        "        -extract) shift; shift; printf 'fake squashfs\\n' > \"$1\"; exit 0 ;;\n"
+        "        -report_el_torito) cat <<'ELTORITO'\n"
+        + ELTORITO_REPORT
+        + "ELTORITO\n        exit 0 ;;\n"
+        + "        -extract) shift; shift; printf 'fake squashfs\\n' > \"$1\"; exit 0 ;;\n"
         "        -osirrox) shift ;;\n"
         "    esac\n"
         "    shift\n"
@@ -161,8 +175,12 @@ def test_synthetic_iso_passes_with_real_xorriso_listing(tmp_path: Path) -> None:
     assert checks["EFI boot image"] == "PASS"
     assert checks["SquashFS"] == "PASS"
     assert report["evidence_method"] == (
-        "xorriso ISO9660 file listing (raw byte markers are not evidence)"
+        "xorriso ISO9660 file listing + El Torito catalog (raw byte markers are not evidence)"
     )
+    assert checks["El Torito catalog"] == "PASS"
+    assert checks["BIOS El Torito entry"] == "PASS"
+    assert checks["UEFI El Torito entry"] == "PASS"
+    assert checks["EFI architecture"] == "PASS"
 
 
 def test_raw_byte_markers_are_not_file_evidence(tmp_path: Path) -> None:

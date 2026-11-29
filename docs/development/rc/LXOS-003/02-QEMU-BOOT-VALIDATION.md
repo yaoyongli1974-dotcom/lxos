@@ -113,7 +113,7 @@ OVMF 不输出串口日志不视为失败；无证据时保持 NOT_VERIFIED 或 
 |---|---|---|
 | qemu_process | PASS | 进程创建且 1 秒后仍存活（明确非引导证据） |
 | uefi_boot | PASS | 串口 `BdsDxe: loading Boot0001 "UEFI QEMU DVD-ROM..."` |
-| bootloader | PASS | 串口 `GNU GRUB version 2.12-9+deb13u1` |
+| bootloader | PASS | 串口 `GNU GRUB version 2.12-9+deb13u4` |
 | kernel_boot | PASS | 串口 `Linux version 6.12.118+deb13-amd64` |
 | live_system | PASS | 串口 `lxos-live login:` 登录提示 |
 

@@ -41,9 +41,17 @@ KEY_COMPONENTS = frozenset(
 
 
 def collect_provenance(
-    sources_dirs: list[Path], apt_logs: list[Path], apt_histories: list[Path]
+    sources_dirs: list[Path],
+    apt_logs: list[Path],
+    apt_histories: list[Path],
+    release_files: list[Path] | None = None,
+    packages_indexes: list[Path] | None = None,
+    deb_hash_files: list[Path] | None = None,
 ) -> dict[str, object]:
     """Collect all available source evidence before reading dpkg status."""
+    releases_inputs = release_files or []
+    index_inputs = packages_indexes or []
+    hash_inputs = deb_hash_files or []
     sources: list[provenance.SourceConfig] = []
     downloads: list[provenance.DownloadRecord] = []
     history: list[provenance.DownloadRecord] = []
@@ -59,6 +67,11 @@ def collect_provenance(
         "downloads": downloads,
         "history": history,
         "signature_failures": failures,
+        "release_evidence": provenance.parse_release_evidence(
+            releases_inputs, [*apt_logs, *apt_histories], sources
+        ),
+        "index_records": provenance.parse_packages_index(index_inputs),
+        "deb_hashes": provenance.parse_deb_hashes(hash_inputs),
     }
 
 
@@ -101,8 +114,24 @@ def parse_dpkg_status(
         downloads = cast("list[provenance.DownloadRecord]", (evidence or {}).get("downloads", []))
         history = cast("list[provenance.DownloadRecord]", (evidence or {}).get("history", []))
         failures = cast("list[str]", (evidence or {}).get("signature_failures", []))
+        index_records = cast(
+            "list[provenance.IndexRecord]", (evidence or {}).get("index_records", [])
+        )
+        releases = cast(
+            "list[provenance.ReleaseEvidence]", (evidence or {}).get("release_evidence", [])
+        )
+        hashes = cast("list[provenance.DebHashRecord]", (evidence or {}).get("deb_hashes", []))
         source_evidence = provenance.build_source_evidence(
-            name, version, sources, downloads, failures, history
+            name,
+            version,
+            sources,
+            downloads,
+            failures,
+            history,
+            arch,
+            index_records,
+            releases,
+            hashes,
         )
         packages.append(
             {
@@ -160,8 +189,12 @@ def write_manifest(
         "generated_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": "dpkg status database from actual build chroot",
         "installation_facts_source": "dpkg status database (installed packages only)",
-        "provenance_model": "dpkg installation facts + APT download/source evidence",
+        "provenance_model": (
+            "dpkg installation facts + S0-S4 APT evidence ladder "
+            "(download, Packages index, Release signature, DEB SHA256)"
+        ),
         "provenance_summary": provenance.summarise(packages),
+        "provenance_level_summary": provenance.summarise_levels(packages),
         "provenance_sources_configured": len(
             cast("list[provenance.SourceConfig]", evidence.get("sources", []))
         ),
@@ -170,6 +203,15 @@ def write_manifest(
         ),
         "signature_verification_failures": cast(
             "list[str]", evidence.get("signature_failures", [])
+        ),
+        "provenance_release_files": len(
+            cast("list[provenance.ReleaseEvidence]", evidence.get("release_evidence", []))
+        ),
+        "provenance_packages_index_records": len(
+            cast("list[provenance.IndexRecord]", evidence.get("index_records", []))
+        ),
+        "provenance_deb_hash_records": len(
+            cast("list[provenance.DebHashRecord]", evidence.get("deb_hashes", []))
         ),
         "package_count": len(packages),
         "packages": packages,
@@ -206,11 +248,39 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="APT history.log containing install records; repeatable",
     )
+    parser.add_argument(
+        "--release-file",
+        type=Path,
+        action="append",
+        default=[],
+        help="Release/InRelease file from APT lists; repeatable",
+    )
+    parser.add_argument(
+        "--packages-index",
+        type=Path,
+        action="append",
+        default=[],
+        help="Packages index from APT lists; repeatable",
+    )
+    parser.add_argument(
+        "--deb-sha256",
+        type=Path,
+        action="append",
+        default=[],
+        help="sha256sum-style DEB artifact records; repeatable",
+    )
     args = parser.parse_args(argv)
 
     try:
         root = args.root or repo_root()
-        evidence = collect_provenance(args.apt_sources_dir, args.apt_log, args.apt_history)
+        evidence = collect_provenance(
+            args.apt_sources_dir,
+            args.apt_log,
+            args.apt_history,
+            args.release_file,
+            args.packages_index,
+            args.deb_sha256,
+        )
         packages = parse_dpkg_status(args.dpkg_status, evidence)
         write_manifest(packages, args.output_dir, root, evidence)
     except (MetadataError, ValueError) as exc:

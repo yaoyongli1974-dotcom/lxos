@@ -23,12 +23,12 @@ BLOCKED / NOT VERIFIED 不是 PASS；已关闭项必须有真实证据。
 
 | 编号 | 问题 | 状态 | 原因 | 后续动作 |
 |---|---|---|---|---|
-| U-08 | GitHub Actions 未实际运行 | NOT VERIFIED | 未推送、未触发 `workflow_dispatch` | 手动触发并保存 run URL、阶段 JSON 与产物 |
+| U-08 | GitHub Actions 未实际运行 | NOT VERIFIED | 已推送代码，但未触发 `workflow_dispatch` | 手动触发并保存 run URL、阶段 JSON 与产物 |
 | U-09 | 真实硬件启动未测试 | NOT VERIFIED | 无目标硬件 | 在 x86_64 UEFI/BIOS 实机写入专用硬件测试报告 |
 | U-10 | 宿主机资源波动 | RISK | 构建期内存/swap 紧张，第二轮因超时中断 | 使用独立构建机或 CI runner，构建前检查 `df -h` / `free -h` |
 | U-11 | fake 工具不是真实证据 | RISK | fake xorriso/QEMU 仅验证逻辑 | 真实工具已重跑全部专项命令；后续回归仍需真实工具 |
 | U-13 | 交互式桌面/中文/网络运行时未验证 | NOT VERIFIED | 需 VNC/会话证据，ISO 结构与串口无法证明 | 进入 Live 会话采集截图、输入法与网络证据 |
-| U-14 | 工作树未提交/推送 | NOT DONE | 用户未授权提交或推送 | 用户明确授权后再提交、推送、打 Tag 或发布 |
+| U-14 | 工作树未提交/推送 | CLOSED | 用户授权后已提交并推送 `6944cd9...` | 无后续动作；Tag/Release 仍需授权 |
 
 ## 3. 关于测试文件改写的说明
 

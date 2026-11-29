@@ -9,14 +9,16 @@ usage() {
     cat <<'EOF'
 Usage: lxos-generate-manifest --dpkg-status PATH [--output-dir DIR]
        [--apt-sources-dir DIR] [--apt-log FILE] [--apt-history FILE]
+       [--release-file FILE] [--packages-index FILE] [--deb-sha256 FILE]
 
 Reads the dpkg status database from the ACTUAL build chroot and writes
 package-manifest.txt and package-manifest.json. Plan package lists are never
 accepted as an installed-package source.
 
-Source provenance is recorded only when explicit APT evidence is supplied.
-Without download logs, every package is marked "unknown" rather than being
-claimed as Debian official. The APT options are repeatable.
+Source provenance uses an S0-S4 ladder: a download URI alone is only S1, a
+Packages index match is S2, verified Release signature evidence is S3, and a
+DEB SHA256 match with the index is S4 ("verified"). Without these inputs every
+package remains "unknown". All evidence options are repeatable.
 EOF
 }
 
@@ -32,6 +34,9 @@ while [[ $# -gt 0 ]]; do
         --apt-sources-dir) PROVENANCE_ARGS+=(--apt-sources-dir "$2"); shift 2 ;;
         --apt-log) PROVENANCE_ARGS+=(--apt-log "$2"); shift 2 ;;
         --apt-history) PROVENANCE_ARGS+=(--apt-history "$2"); shift 2 ;;
+        --release-file) PROVENANCE_ARGS+=(--release-file "$2"); shift 2 ;;
+        --packages-index) PROVENANCE_ARGS+=(--packages-index "$2"); shift 2 ;;
+        --deb-sha256) PROVENANCE_ARGS+=(--deb-sha256 "$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) lxos_die "unknown option: $1" ;;
     esac

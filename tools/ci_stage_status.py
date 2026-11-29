@@ -37,7 +37,11 @@ DEFAULT_REQUIRED = (
     "iso_artifact_validation",
     "qemu_uefi_boot_test",
     "live_system_boot_test",
+    "desktop_runtime",
+    "chinese_runtime",
+    "network_runtime",
     "artifact_integrity",
+    "stage_evidence_integrity",
 )
 
 
@@ -77,24 +81,43 @@ def write_stage(
 def load_stages(search_dir: Path) -> dict[str, dict[str, Any]]:
     """Load all stage evidence files below *search_dir*, indexed by stage."""
     stages: dict[str, dict[str, Any]] = {}
+    invalid: list[str] = []
     if not search_dir.is_dir():
+        stages["stage_evidence_integrity"] = {
+            "stage": "stage_evidence_integrity",
+            "status": FAIL,
+            "evidence_method": "stage evidence search directory must exist",
+            "evidence": [str(search_dir)],
+            "evidence_file": "",
+        }
         return stages
     for path in sorted(search_dir.rglob("stage-*.json")):
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            invalid.append(str(path))
             continue
         if not isinstance(document, dict):
+            invalid.append(str(path))
             continue
         stage = str(document.get("stage", ""))
         if not stage or "status" not in document:
+            invalid.append(str(path))
             continue
         try:
             document["status"] = normalise_status(str(document["status"]))
         except ValueError:
+            invalid.append(str(path))
             continue
         document["evidence_file"] = str(path)
         stages[stage] = document
+    stages["stage_evidence_integrity"] = {
+        "stage": "stage_evidence_integrity",
+        "status": FAIL if invalid else PASS,
+        "evidence_method": "every stage-*.json must be valid JSON with a known status",
+        "evidence": invalid,
+        "evidence_file": "",
+    }
     return stages
 
 
@@ -112,10 +135,14 @@ def stage_status(
     stage: str,
     stages: dict[str, dict[str, Any]],
     results: dict[str, str],
+    expected_commit: str | None = None,
 ) -> str:
     """Return the only defensible status for *stage*."""
     document = stages.get(stage)
     if document is not None:
+        recorded = str(document.get("git_commit", ""))
+        if expected_commit and recorded and recorded != expected_commit:
+            return FAIL
         return str(document["status"])
     return status_from_action_result(results.get(stage, ""))
 
@@ -138,13 +165,15 @@ def summarise(
     required: list[str],
     output: Path,
     markdown: Path | None = None,
+    expected_commit: str | None = None,
 ) -> dict[str, Any]:
     """Write a structured, auditable CI acceptance summary."""
-    statuses = {name: stage_status(name, stages, results) for name in required}
+    statuses = {name: stage_status(name, stages, results, expected_commit) for name in required}
     document: dict[str, Any] = {
         "schema": "lxos-ci-acceptance-1",
         "timestamp_utc": utc_now(),
         "required_stages": required,
+        "expected_commit": expected_commit or "",
         "stages": statuses,
         "stage_evidence": {
             name: stages[name].get("evidence_file", "") for name in required if name in stages
@@ -159,7 +188,7 @@ def summarise(
     output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if markdown is not None:
         lines = [
-            "# LXOS-003 CI acceptance summary",
+            "# LXOS-004 CI acceptance summary",
             "",
             f"Final status: **{document['final_status']}**",
             "",
@@ -209,6 +238,9 @@ def main(argv: list[str] | None = None) -> int:
     summary_parser.add_argument("--required", default=",".join(DEFAULT_REQUIRED))
     summary_parser.add_argument("--output", type=Path, required=True)
     summary_parser.add_argument("--markdown", type=Path)
+    summary_parser.add_argument(
+        "--commit", help="expected git commit for every stage that records one"
+    )
 
     args = parser.parse_args(argv)
     try:
@@ -228,15 +260,16 @@ def main(argv: list[str] | None = None) -> int:
             required = [name.strip() for name in args.required.split(",") if name.strip()]
             if not required:
                 raise ValueError("--required must contain at least one stage")
-            summarise(
+            document = summarise(
                 load_stages(args.search_dir),
                 parse_results(args.result),
                 required,
                 args.output,
                 markdown=args.markdown,
+                expected_commit=args.commit,
             )
             print(f"Wrote {args.output}")
-            return 0
+            return 0 if document["final_status"] == PASS else 1
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 4

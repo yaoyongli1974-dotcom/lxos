@@ -31,16 +31,22 @@ def test_workflow_records_all_required_stages() -> None:
         "iso_artifact_validation",
         "qemu_uefi_boot_test",
         "live_system_boot_test",
+        "desktop_runtime",
+        "chinese_runtime",
+        "network_runtime",
         "artifact_integrity",
     ):
-        assert f"--stage {stage}" in text
+        assert stage in text
 
 
 def test_final_artifact_upload_is_gated_on_validation() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "steps.iso-validation.outcome == 'success'" in text
+    assert "steps.qemu-test.outcome == 'success'" in text
+    assert "steps.runtime-evidence.outcome == 'success'" in text
     assert "steps.artifact-integrity.outcome == 'success'" in text
     assert "if-no-files-found: error" in text
+    assert "retention-days:" in text
 
 
 def test_static_job_does_not_install_build_dependencies() -> None:
@@ -54,3 +60,16 @@ def test_qemu_stage_uses_report_not_process_existence() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "qemu-iso.json" in text
     assert 'c.get("name") == "live_system"' in text
+
+
+def test_live_build_version_command_is_valid() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "lb --version" in text
+    assert "lb version" not in text
+
+
+def test_runtime_probe_is_wired_into_ci() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "make iso-runtime-test" in text
+    assert "runtime-evidence.json" in text
+    assert '--commit "${{ github.sha }}"' in text

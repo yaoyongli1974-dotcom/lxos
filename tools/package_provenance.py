@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Evidence-based APT source provenance for the LX OS package manifest.
+"""Evidence-graded APT source provenance for the LX OS package manifest.
 
-Dpkg status records *that* a package is installed and at which version.  They do
-not record where the DEB was downloaded from, whether a Release file was
-verified, or whether the repository was official.  This module keeps those two
-facts apart:
+Dpkg status records *that* a package is installed and at which version.  It does
+not record where the DEB came from, whether a Release file was verified, or
+whether the downloaded artifact matches the repository index.
 
-* installation facts come from dpkg status;
-* source facts require APT download logs, sources configuration, or both.
+This module implements an explicit S0-S4 ladder:
 
-No source status is inferred from a package name or version alone.
+* S0 unknown            - no usable source evidence
+* S1 download_observed  - a real ``Get:`` line exists
+* S2 repository_attributed - download matches a Packages index and source config
+* S3 signature_verified - the Release metadata has positive signature evidence
+* S4 verified           - the DEB SHA256 matches the index entry
+
+Domain classification is evidence only.  It can never produce S3 or S4.
 """
 
 from __future__ import annotations
@@ -27,6 +31,28 @@ UNKNOWN = "unknown"
 VERIFIED = "verified"
 CONFIGURED = "configured"
 MIXED = "mixed"
+DOWNLOAD_OBSERVED = "download_observed"
+REPOSITORY_ATTRIBUTED = "repository_attributed"
+SIGNATURE_VERIFIED = "signature_verified"
+CONFLICT = "conflict"
+
+LEVEL_S0 = "S0"
+LEVEL_S1 = "S1"
+LEVEL_S2 = "S2"
+LEVEL_S3 = "S3"
+LEVEL_S4 = "S4"
+
+LEVEL_BY_STATUS = {
+    UNKNOWN: LEVEL_S0,
+    CONFLICT: LEVEL_S0,
+    CONFIGURED: LEVEL_S0,
+    DOWNLOAD_OBSERVED: LEVEL_S1,
+    LOCAL: LEVEL_S1,
+    THIRD_PARTY: LEVEL_S1,
+    REPOSITORY_ATTRIBUTED: LEVEL_S2,
+    SIGNATURE_VERIFIED: LEVEL_S3,
+    VERIFIED: LEVEL_S4,
+}
 
 _LIST_RE = re.compile(
     r"^(?P<kind>deb|deb-src)\s+"
@@ -36,7 +62,7 @@ _LIST_RE = re.compile(
     r"(?:\s+(?P<components>.*))?$"
 )
 _GET_RE = re.compile(
-    r"^(?:Get|Hit|Del):\d+\s+"
+    r"^Get:\d+\s+"
     r"(?P<uri>\S+)\s+"
     r"(?P<suite_component>\S+)\s+"
     r"(?P<architecture>\S+)\s+"
@@ -57,6 +83,10 @@ _SIGNATURE_PATTERNS = (
     "InRelease is not valid",
     "Release file expired",
 )
+_SIGNATURE_SUCCESS_RE = re.compile(
+    r"Good signature from|Signature verified|valid signature|gpgv:\s*Good signature", re.IGNORECASE
+)
+_SHA256_RE = re.compile(r"^(?P<sha256>[0-9a-fA-F]{64})\s+\*?(?P<filename>\S+)$")
 
 
 @dataclass(frozen=True)
@@ -75,7 +105,7 @@ class SourceConfig:
 
 @dataclass(frozen=True)
 class DownloadRecord:
-    """One APT download log line proving a DEB was actually fetched."""
+    """One real ``Get:`` line proving a DEB was fetched."""
 
     package: str
     version: str
@@ -85,6 +115,44 @@ class DownloadRecord:
     architecture: str
     kind: str
     log_file: str
+    line: int
+
+
+@dataclass(frozen=True)
+class ReleaseEvidence:
+    """Release/InRelease metadata with explicit signature-verification evidence."""
+
+    suite: str
+    component: str
+    source_file: str
+    signature_success: bool
+    signature_evidence: str
+    signed_by: str | None = None
+
+
+@dataclass(frozen=True)
+class IndexRecord:
+    """One Packages-index entry providing a version and artifact SHA256."""
+
+    package: str
+    version: str
+    architecture: str
+    filename: str
+    sha256: str
+    size: str
+    source_file: str
+    line: int
+    suite: str = ""
+    component: str = ""
+
+
+@dataclass(frozen=True)
+class DebHashRecord:
+    """One sha256sum-style record for a downloaded DEB artifact."""
+
+    sha256: str
+    filename: str
+    source_file: str
     line: int
 
 
@@ -137,8 +205,9 @@ def parse_sources_file(path: Path) -> list[SourceConfig]:
                 fields[last_key] = value.strip()
             if fields.get("enabled", "yes").lower() in {"no", "false", "0"}:
                 continue
+            if fields.get("trusted", "no").lower() in {"yes", "true", "1"}:
+                continue
             signed_by = fields.get("signed-by")
-            format_name = "deb822"
             for uri in fields.get("uris", "").split():
                 uri_kind = classify_uri(uri)
                 for suite in fields.get("suites", "").split():
@@ -152,7 +221,7 @@ def parse_sources_file(path: Path) -> list[SourceConfig]:
                                 kind=uri_kind,
                                 signed_by=signed_by,
                                 source_file=str(path),
-                                format=format_name,
+                                format="deb822",
                             )
                         )
         return results
@@ -205,7 +274,7 @@ def parse_sources_dir(path: Path) -> list[SourceConfig]:
 
 
 def parse_apt_log(path: Path) -> list[DownloadRecord]:
-    """Extract actual DEB download events from an APT term.log-style file."""
+    """Extract actual DEB download events (``Get:`` only) from an APT log."""
     if not path.is_file():
         return []
     results: list[DownloadRecord] = []
@@ -244,10 +313,11 @@ def parse_apt_history(path: Path) -> list[DownloadRecord]:
         match = _HISTORY_RE.match(line.strip())
         if not match:
             continue
+        version = match.group("version").rstrip(",")
         results.append(
             DownloadRecord(
                 package=match.group("package"),
-                version=match.group("version"),
+                version=version,
                 uri="",
                 suite="",
                 component="",
@@ -272,8 +342,135 @@ def find_signature_failures(paths: Iterable[Path]) -> list[str]:
     return failures
 
 
+def _release_fields_from_filename(path: Path) -> tuple[str, str]:
+    """Best-effort suite/component extraction from an APT lists filename."""
+    parts = path.name.split("_")
+    if "dists" not in parts:
+        return "", ""
+    index = parts.index("dists")
+    suite = parts[index + 1] if len(parts) > index + 1 else ""
+    component = parts[index + 2] if len(parts) > index + 2 else ""
+    if component in {"InRelease", "Release", "Packages", "Sources"}:
+        component = ""
+    return suite, component
+
+
+def parse_release_evidence(
+    paths: Iterable[Path], signature_logs: Iterable[Path], sources: list[SourceConfig]
+) -> list[ReleaseEvidence]:
+    """Build Release evidence; success requires explicit log proof, not file presence."""
+    success_lines: list[str] = []
+    for log in signature_logs:
+        if not log.is_file():
+            continue
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            if _SIGNATURE_SUCCESS_RE.search(line):
+                success_lines.append(line.strip())
+    results: list[ReleaseEvidence] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        suite, component = _release_fields_from_filename(path)
+        signed_by = next(
+            (source.signed_by for source in sources if source.suite == suite and source.signed_by),
+            None,
+        )
+        matching = [
+            line
+            for line in success_lines
+            if path.name in line or (suite and suite in line) or (signed_by and signed_by in line)
+        ]
+        results.append(
+            ReleaseEvidence(
+                suite=suite,
+                component=component,
+                source_file=str(path),
+                signature_success=bool(matching),
+                signature_evidence=matching[0] if matching else "",
+                signed_by=signed_by,
+            )
+        )
+    return results
+
+
+def parse_packages_index(paths: Iterable[Path]) -> list[IndexRecord]:
+    """Parse Debian Packages indexes into version/hash lookup records."""
+    results: list[IndexRecord] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        suite, component = _release_fields_from_filename(path)
+        fields: dict[str, str] = {}
+        line_number = 0
+        for line_number, raw in enumerate(
+            path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
+        ):
+            if raw.strip():
+                if ":" in raw and not raw.startswith(" "):
+                    key, _, value = raw.partition(":")
+                    fields[key.strip()] = value.strip()
+                continue
+            if not fields:
+                continue
+            if fields.get("Package") and fields.get("Version"):
+                results.append(
+                    IndexRecord(
+                        package=fields["Package"],
+                        version=fields["Version"],
+                        architecture=fields.get("Architecture", ""),
+                        filename=fields.get("Filename", ""),
+                        sha256=fields.get("SHA256", ""),
+                        size=fields.get("Size", ""),
+                        source_file=str(path),
+                        line=line_number,
+                        suite=suite,
+                        component=component,
+                    )
+                )
+            fields.clear()
+        if fields.get("Package") and fields.get("Version"):
+            results.append(
+                IndexRecord(
+                    package=fields["Package"],
+                    version=fields["Version"],
+                    architecture=fields.get("Architecture", ""),
+                    filename=fields.get("Filename", ""),
+                    sha256=fields.get("SHA256", ""),
+                    size=fields.get("Size", ""),
+                    source_file=str(path),
+                    line=line_number + 1,
+                    suite=suite,
+                    component=component,
+                )
+            )
+    return results
+
+
+def parse_deb_hashes(paths: Iterable[Path]) -> list[DebHashRecord]:
+    """Parse sha256sum-style artifact records for downloaded DEB files."""
+    results: list[DebHashRecord] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        for number, line in enumerate(
+            path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
+        ):
+            match = _SHA256_RE.match(line.strip())
+            if not match:
+                continue
+            results.append(
+                DebHashRecord(
+                    sha256=match.group("sha256").lower(),
+                    filename=Path(match.group("filename")).name,
+                    source_file=str(path),
+                    line=number,
+                )
+            )
+    return results
+
+
 def _download_evidence(record: DownloadRecord) -> str:
-    return f"apt download log {record.log_file}:{record.line} -> {record.uri}"
+    return f"apt Get log {record.log_file}:{record.line} -> {record.uri}"
 
 
 def _matching_config(record: DownloadRecord, sources: list[SourceConfig]) -> SourceConfig | None:
@@ -289,6 +486,34 @@ def _matching_config(record: DownloadRecord, sources: list[SourceConfig]) -> Sou
     return None
 
 
+def _matching_index(
+    record: DownloadRecord, architecture: str | None, indexes: list[IndexRecord]
+) -> IndexRecord | None:
+    for item in indexes:
+        if item.package != record.package or item.version != record.version:
+            continue
+        if item.architecture and architecture and item.architecture != architecture:
+            continue
+        if item.suite and item.suite != record.suite:
+            continue
+        if item.component and record.component and item.component != record.component:
+            continue
+        return item
+    return None
+
+
+def _matching_release(
+    record: DownloadRecord, releases: list[ReleaseEvidence]
+) -> ReleaseEvidence | None:
+    for release in releases:
+        if release.suite and release.suite != record.suite:
+            continue
+        if release.component and record.component and release.component != record.component:
+            continue
+        return release
+    return None
+
+
 def build_source_evidence(
     name: str,
     version: str,
@@ -296,28 +521,61 @@ def build_source_evidence(
     downloads: list[DownloadRecord],
     signature_failures: list[str] | None = None,
     install_history: list[DownloadRecord] | None = None,
+    architecture: str | None = None,
+    index_records: list[IndexRecord] | None = None,
+    release_evidence: list[ReleaseEvidence] | None = None,
+    deb_hashes: list[DebHashRecord] | None = None,
 ) -> dict[str, object]:
-    """Build a provenance block for one installed package.
-
-    Status is derived only from supplied evidence.  A package without a
-    matching download record is never called "Debian official".
-    """
+    """Build an evidence-graded provenance block for one installed package."""
     failures = signature_failures or []
     history = install_history or []
-    matches = [d for d in downloads if d.package == name and d.version == version]
+    indexes = index_records or []
+    releases = release_evidence or []
+    hashes = deb_hashes or []
     evidence: list[str] = []
     repository: str | None = None
     uri: str | None = None
     suite: str | None = None
     component: str | None = None
     signature_verified: bool | None = None
+    status = UNKNOWN
+    artifact_sha256: str | None = None
+    index_verified = False
+    hash_verified = False
+    signed_by: str | None = None
 
-    if matches:
+    version_matches = [d for d in downloads if d.package == name and d.version == version]
+    wrong_arch = [
+        d
+        for d in version_matches
+        if architecture and d.architecture and d.architecture != architecture
+    ]
+    matches = [d for d in version_matches if d not in wrong_arch]
+
+    if wrong_arch:
+        status = CONFLICT
+        evidence.append("architecture mismatch between dpkg status and APT download record")
+        evidence.extend(_download_evidence(record) for record in wrong_arch)
+        repository = "unknown (architecture mismatch)"
+    elif not matches:
+        historical = [d for d in downloads if d.package == name]
+        if historical:
+            status = CONFIGURED
+            repository = "APT download exists for a different version (not attributed)"
+            evidence.extend(_download_evidence(record) for record in historical)
+            evidence.append("no download record for the currently installed version")
+        elif any(d.package == name for d in history):
+            repository = "APT history install record only (no source evidence)"
+            evidence.append(f"apt history install record for {name}; download source unknown")
+        else:
+            repository = "unknown (no download evidence)"
+            evidence.append("dpkg status only; no APT Get record, Release proof, or index hash")
+    else:
         uris = {record.uri for record in matches}
         if len(uris) > 1:
             status = MIXED
             evidence.extend(_download_evidence(record) for record in matches)
-            repository = "multiple sources (apt download evidence)"
+            repository = "multiple sources (conflicting apt Get evidence)"
         else:
             record = matches[0]
             evidence.append(_download_evidence(record))
@@ -327,74 +585,118 @@ def build_source_evidence(
                 return record.uri in item or re.search(rf"\b{re.escape(name)}\b", item) is not None
 
             failing = [item for item in failures if mentions_current(item)]
-            # A generic failure that names neither a URI nor a package makes every
-            # download in that log untrustworthy.  Failures about other packages
-            # are not silently generalised to this one.
             if not failing and any("://" not in item for item in failures):
                 failing = [item for item in failures if "://" not in item]
             if failing:
-                status = UNKNOWN
                 signature_verified = False
                 evidence.extend(f"signature verification failure: {item}" for item in failing)
                 repository = f"{record.kind} (signature verification failed)"
-            else:
+            elif record.kind == LOCAL:
+                status = LOCAL
+                repository = "local DEB (apt Get evidence)"
+            elif record.kind == THIRD_PARTY:
+                status = THIRD_PARTY
+                repository = f"third-party repository ({record.uri})"
+            elif record.kind == OFFICIAL:
                 config = _matching_config(record, sources)
-                if config and config.signed_by:
-                    signature_verified = True
-                    evidence.append(f"explicit Release signing key: {config.signed_by}")
-                if record.kind == OFFICIAL:
-                    repository = "Debian official repository (apt download evidence)"
+                signed_by = config.signed_by if config else None
+                release = _matching_release(record, releases)
+                index = _matching_index(record, architecture or "", indexes)
+                if release:
+                    signature_verified = release.signature_success
+                    if release.signature_success:
+                        evidence.append(f"verified Release signature: {release.signature_evidence}")
+                    else:
+                        evidence.append(
+                            "Release metadata present without verified signature: "
+                            f"{release.source_file}"
+                        )
+                if index:
+                    index_verified = True
+                    artifact_sha256 = index.sha256 or None
+                    evidence.append(
+                        f"Packages index match {index.source_file}:{index.line} {index.version}"
+                    )
+                if hashes and artifact_sha256:
+                    for item in hashes:
+                        if (
+                            item.sha256 == artifact_sha256.lower()
+                            and index
+                            and Path(index.filename).name == item.filename
+                        ):
+                            hash_verified = True
+                            evidence.append(
+                                f"DEB SHA256 verified in {item.source_file}:{item.line}"
+                            )
+                            break
+                    if not hash_verified:
+                        evidence.append("DEB artifact hash missing or mismatched; cannot reach S4")
+                if hash_verified and signature_verified and index_verified:
                     status = VERIFIED
-                elif record.kind == LOCAL:
-                    repository = "local DEB (apt download evidence)"
-                    status = LOCAL
-                elif record.kind == THIRD_PARTY:
-                    repository = f"third-party repository ({record.uri})"
-                    status = THIRD_PARTY
+                    repository = (
+                        "Debian official repository (Release signature + DEB SHA256 verified)"
+                    )
+                elif signature_verified and index_verified:
+                    status = SIGNATURE_VERIFIED
+                    repository = (
+                        "Debian official repository (Release signature verified, hash unproven)"
+                    )
+                elif index_verified:
+                    status = REPOSITORY_ATTRIBUTED
+                    repository = (
+                        "Debian official repository (Packages index attributed, signature unproven)"
+                    )
                 else:
-                    repository = f"unclassified source ({record.uri})"
-                    status = UNKNOWN
-    else:
-        historical = [d for d in downloads if d.package == name]
-        if historical:
-            status = CONFIGURED
-            repository = (
-                "APT source has historical download record for this package (version mismatch)"
-            )
-            evidence.extend(_download_evidence(record) for record in historical)
-            evidence.append("no download record for the currently installed version")
-        elif any(d.package == name for d in history):
-            status = UNKNOWN
-            repository = "APT history install record only (no source evidence)"
-            evidence.append(f"apt history install record for {name}; download source unknown")
-        else:
-            status = UNKNOWN
-            repository = "unknown (no download evidence)"
-            evidence.append("dpkg status only; no APT download or source evidence")
+                    status = DOWNLOAD_OBSERVED
+                    repository = "Debian official repository (download observed only)"
+            else:
+                repository = f"unclassified source ({record.uri})"
 
+    evidence_level = LEVEL_BY_STATUS.get(status, LEVEL_S0)
     return {
         "status": status,
+        "evidence_level": evidence_level,
         "repository": repository,
         "uri": uri,
         "suite": suite,
         "component": component,
+        "architecture": architecture,
         "signature_verified": signature_verified,
+        "index_verified": index_verified,
+        "hash_verified": hash_verified,
+        "artifact_sha256": artifact_sha256,
+        "signed_by": signed_by,
         "evidence": evidence,
     }
 
 
 def summarise(records: Iterable[dict[str, object]]) -> dict[str, int]:
-    """Count provenance statuses in a manifest."""
+    """Count provenance statuses in a manifest, keeping legacy keys stable."""
     summary = {
         VERIFIED: 0,
+        SIGNATURE_VERIFIED: 0,
+        REPOSITORY_ATTRIBUTED: 0,
+        DOWNLOAD_OBSERVED: 0,
         CONFIGURED: 0,
         LOCAL: 0,
         THIRD_PARTY: 0,
         MIXED: 0,
+        CONFLICT: 0,
         UNKNOWN: 0,
     }
     for record in records:
         status = str(record.get("source_status", UNKNOWN))
         if status in summary:
             summary[status] += 1
+    return summary
+
+
+def summarise_levels(records: Iterable[dict[str, object]]) -> dict[str, int]:
+    """Count S0-S4 evidence levels across a manifest."""
+    summary = {LEVEL_S0: 0, LEVEL_S1: 0, LEVEL_S2: 0, LEVEL_S3: 0, LEVEL_S4: 0}
+    for record in records:
+        source = record.get("source")
+        level = source.get("evidence_level", LEVEL_S0) if isinstance(source, dict) else LEVEL_S0
+        if str(level) in summary:
+            summary[str(level)] += 1
     return summary

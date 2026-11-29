@@ -143,7 +143,7 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
               live-build debootstrap xorriso squashfs-tools qemu-system-x86 ovmf
             echo "== tool versions =="
-            lb version
+            lb --version
             debootstrap --version | head -n 1
             xorriso --version | head -n 1
             mksquashfs -version | head -n 1
@@ -291,6 +291,47 @@ jobs:
             --commit "${{ github.sha }}"
           exit "$rc"
 
+      - name: Live desktop, Chinese and network runtime evidence
+        id: runtime-evidence
+        run: |
+          set +e
+          make iso-runtime-test RUNTIME_ARGS="--iso build/iso/lxos-0.2.0-dev-amd64.iso --output-dir build/iso/runtime-evidence --timeout 120" \
+            2>&1 | tee build/test/reports/runtime-evidence.log
+          rc=${PIPESTATUS[0]}
+          readarray -t runtime < <(
+            python - <<'PY'
+          import json
+          from pathlib import Path
+          report = Path("build/iso/runtime-evidence/runtime-evidence.json")
+          try:
+              checks = {
+                  item["name"]: item["status"]
+                  for item in json.loads(report.read_text(encoding="utf-8")).get("checks", [])
+              }
+          except (OSError, ValueError, TypeError):
+              checks = {}
+          for name in ("xfce_desktop", "chinese_display", "network_connectivity"):
+              print(checks.get(name, "NOT_VERIFIED"))
+          PY
+          )
+          desktop=${runtime[0]:-NOT_VERIFIED}
+          chinese=${runtime[1]:-NOT_VERIFIED}
+          network=${runtime[2]:-NOT_VERIFIED}
+          for stage in desktop_runtime:${desktop} chinese_runtime:${chinese} network_runtime:${network}; do
+            name=${stage%%:*}
+            status=${stage#*:}
+            python tools/ci_stage_status.py stage \
+              --stage "$name" --status "$status" \
+              --method "qemu_runtime_probe serial + QEMU monitor screendump evidence" \
+              --output "build/test/reports/stage-${name}.json" \
+              --evidence build/iso/runtime-evidence/runtime-evidence.json \
+              --evidence build/iso/runtime-evidence/runtime-desktop.ppm \
+              --evidence build/test/reports/runtime-evidence.log \
+              --details "Runtime probe rc=${rc}; stage evidence comes from the probe report, never from process existence" \
+              --commit "${{ github.sha }}"
+          done
+          exit "$rc"
+
       - name: Verify artifact integrity
         id: artifact-integrity
         run: |
@@ -327,10 +368,11 @@ jobs:
           python tools/ci_stage_status.py summary \
             --search-dir build/test/reports \
             --output build/test/reports/ci-acceptance-summary.json \
-            --markdown "$GITHUB_STEP_SUMMARY"
+            --markdown "$GITHUB_STEP_SUMMARY" \
+            --commit "${{ github.sha }}"
 
       - name: Upload validated build artifacts
-        if: ${{ steps.iso-validation.outcome == 'success' && steps.artifact-integrity.outcome == 'success' }}
+        if: ${{ steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: lxos-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-${{ github.run_id }}
@@ -345,6 +387,7 @@ jobs:
             build/test/reports/ci-acceptance-summary.json
             build/test/reports/qemu-*.log
           if-no-files-found: error
+          retention-days: 30
 
       - name: Upload diagnostic logs
         if: always()

@@ -15,7 +15,9 @@
 - LXOS-002 审计、架构、构建、QEMU、软件包审计、验收与构建说明文档；
 - LXOS-003 真实性整改：`boot_status.py`、`ci_stage_status.py`、`package_provenance.py`；
 - 分阶段 QEMU 启动证据模型、xorriso ISO 结构检查、真实/静态 Live Build 配置分离、
-  CI 阶段证据落盘与 10 份 LXOS-003 验收/证据报告。
+  CI 阶段证据落盘与 10 份 LXOS-003 验收/证据报告；
+- LXOS-004 真实性整改：S0-S4 供应链证据阶梯、El Torito 引导目录校验、QEMU 运行时探针、
+  `artifact_binding.py` 产物关联、畸形 stage JSON/commit 交叉验证，以及 7 份 LXOS-004 证据报告。
 
 ### Changed
 
@@ -24,7 +26,10 @@
 - `iso_check.py` 由原始字节标记扫描改为 xorriso ISO9660 文件列表证据；
 - `package_manifest.py` 不再默认宣称官方来源，改为基于 APT 证据判定，缺省为 `unknown`；
 - QEMU 启动结果不再由进程启动冒充，改为 `qemu_process`/`uefi_boot`/`bootloader`/`kernel_boot`/`live_system` 五阶段独立判定；
-- Makefile 新增 `iso-static-check`，`iso-config-check` 改为需要 `lb` 的真实配置检查；CI 以阶段证据文件判定状态。
+- Makefile 新增 `iso-static-check`，`iso-config-check` 改为需要 `lb` 的真实配置检查；CI 以阶段证据文件判定状态；
+- `iso_check.py` 把 EFI 引导镜像与 El Torito 引导项分离为独立决定性检查，不再复用同一文件路径；
+- `ci_stage_status.py` 将必需 stage 扩展为 12 项，畸形 JSON 与 commit 不一致记为 FAIL，摘要非 PASS 退出非 0；
+- README/CHANGELOG 与 LXOS-002/003 报告中的过期提交状态、测试数量、GRUB 版本与无效 `lb version` 已更正。
 
 ### Verified
 
@@ -34,12 +39,15 @@
   SquashFS 有效 4.0 超级块，`/etc/lxos-release` 身份 PASS，包清单 981 包；
 - 真实 QEMU/UEFI 五阶段启动 PASS：固件、GRUB、内核 6.12.118、Live 登录提示均有串口证据；
   报告见 `build/iso/validation-report.json` 与 `build/iso/canonical-qemu/reports/qemu-iso.json`。
+- LXOS-004 真实运行证据：QEMU monitor `screendump` 取得 1280×800 XFCE 桌面截图；
+  `locale`/`fc-match`/fcitx 环境变量证明中文环境；DHCP `10.0.2.15/24`、默认路由与 DNS 证明网络；
+  `artifact_binding.py` 关联 ISO、commit 与全部报告哈希，Overall PASS。
 
 ### Blocked / NOT VERIFIED
 
 - GitHub Actions 尚未实际运行；交互式 XFCE 桌面、中文输入法与网络运行时尚未取证；
 - 真实包来源证据不足，981 个包保持 `unknown`，没有声明任何 `verified`；
-- 工作树尚未提交、推送、打 Tag 或发布 Release。详见
+- LXOS-003 整改已提交并推送至 `origin/main`（`6944cd9...`），未打 Tag 或发布 Release。详见
   [LXOS-002 验收报告](docs/development/rc/LXOS-002-ACCEPTANCE-REPORT.md) 与
   [LXOS-003 整改验收总报告](docs/development/rc/LXOS-003/00-LXOS-003-MASTER-ACCEPTANCE.md)。
 
