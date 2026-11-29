@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68,<81", "wheel>=0.41"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lx-os"
+description = "LX OS engineering foundation and project metadata utilities"
+readme = "README.md"
+requires-python = ">=3.12"
+dynamic = ["version"]
+keywords = ["debian", "linux", "desktop", "lx-os"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Operating System",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3,<10",
+  "ruff>=0.8,<1",
+  "mypy>=1.13,<2",
+  "pre-commit>=4.0,<5",
+  "build>=1.2,<2",
+]
+
+# The version is NOT duplicated here: setuptools reads it from VERSION.
+[tool.setuptools.dynamic]
+version = { file = ["VERSION"] }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "tools"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lx_os"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "tools"]
+warn_unused_configs = true
+show_error_codes = true
