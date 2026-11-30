@@ -101,3 +101,13 @@
 * 本地门禁：pytest 526 passed，ruff/format/mypy(25)/doc/project PASS。
 
 CLOUD_PATH_A / CLOUD_PATH_B / FINAL_ISO_SHA256_CONSISTENCY 仍为 NOT VERIFIED，等待修复后新云端 run。
+
+## 6d. 云端 run #6 失败与最终证据参数修复
+
+真实云端 run `46409895417`（manual workflow_dispatch，commit `ff43a7d4d3d400ad6a970e5140f2b7570a09b95b`，created 2026-11-30T11:30:05Z）整体 FAILURE：
+
+* static-check job `141817792173` SUCCESS（含 secret scan 与上传）。
+* build-iso job `141818725809` 在 `Build ISO` 步骤 FAILURE；前置的 identity freeze、live-build config check 均 SUCCESS，说明身份冻结顺序修复生效。
+* 剩余根因：`ci_stage_status.py` 的 `--evidence` 仍有裸位置参数（`ci-live-build-config.log`、`build-identity.json`、`execution-evidence.json`），产生 `unrecognized arguments`；级联 manifest 缺失。
+
+已在工作树将三处裸路径全部改为可重复的 `--evidence PATH`（替换计数 2/1/2），YAML 解析通过。全量门禁：pytest 526 passed，ruff/format/mypy(25) PASS。云端 Path A/B 与最终 ISO SHA256 仍未验证；必须在新 commit 上重新手动触发云端 run。

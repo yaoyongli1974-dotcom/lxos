@@ -269,7 +269,7 @@ jobs:
             --method "config/live-build/auto/config real mode via make iso-config-check" \
             --output build/test/reports/stage-live_build_config_check.json \
             --evidence build/test/reports/live-build-config.json \
-            build/test/reports/ci-live-build-config.log \
+            --evidence build/test/reports/ci-live-build-config.log \
             --details "Real lb config execution; static PASS does not imply this PASS; rc=${rc}" \
             --commit "${{ github.sha }}"
           python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
@@ -277,7 +277,7 @@ jobs:
             --build-id "$LXOS_BUILD_ID" \
             --method "config/live-build/auto/config real mode via make iso-config-check" \
             --evidence build/test/reports/live-build-config.json \
-            build/test/reports/ci-live-build-config.log \
+            --evidence build/test/reports/ci-live-build-config.log \
             --error-summary "live_build_config_check rc=${rc} status=${status}" \
             --details "Real lb config execution; static PASS does not imply this PASS; rc=${rc}"
           exit "$rc"
@@ -342,7 +342,7 @@ jobs:
             --method "make iso-build (real lb build, no simulated ISO); identity frozen before build" \
             --evidence build/test/reports/iso-build.log \
             --evidence build/iso/build.log \
-            build/iso/build-identity.json \
+            --evidence build/iso/build-identity.json \
             --error-summary "live_build_execution rc=${rc} status=${status}" \
             --details "ISO build execution rc=${rc}; artifact presence checked in later stage"
           finalize_rc=0
@@ -377,7 +377,7 @@ jobs:
             --method "finalize and verify real exit codes must both be zero" \
             --output build/test/reports/stage-build_execution_verification.json \
             --evidence build/test/reports/execution-verification.json \
-            build/iso/execution-evidence.json \
+            --evidence build/iso/execution-evidence.json \
             --details "finalize_rc=${finalize_rc} verify_rc=${verify_rc}" \
             --commit "${{ github.sha }}"
           python tools/ci_stage_status.py "$([ "$evidence_status" = PASS ] && echo pass || echo fail)" \
@@ -385,7 +385,7 @@ jobs:
             --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
             --method "execution evidence finalize/verify exit codes" \
             --evidence build/test/reports/execution-verification.json \
-            build/iso/execution-evidence.json \
+            --evidence build/iso/execution-evidence.json \
             --error-summary "finalize_rc=${finalize_rc} verify_rc=${verify_rc}" \
             --details "No later step may overwrite this verification verdict"
           if [ "$rc" -eq 0 ] && [ "$finalize_rc" -ne 0 ]; then rc="$finalize_rc"; fi
