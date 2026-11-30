@@ -56,3 +56,12 @@
 ## 发布结论
 
 不具备发布条件。需管理员配置 `lxos-release-gate` 环境的 Required Reviewers、Deployment Branch Policy 与允许分支，并配置独立验证密钥；还需具备 `actions:write` 的 token 或维护者手动触发真实云端 Path A/B，取得 Run ID/Attempt/artifact 并完成 SHA256 下载比对后，方可重新评估。推送地址：`git@github.com:yaoyongli1974-dotcom/lxos.git`，分支 `fix/lxos-013-environment-trust-release-acceptance`。
+
+## 真实云端运行诊断与修复（补充）
+
+* 真实手动 run #2：`46375671055`，attempt 1，event `workflow_dispatch`，head `b09d88f981a53f5c5231e5bb510f21bcade74e7c`，URL https://github.com/yaoyongli1974-dotcom/lxos/actions/runs/46375671055。static-check 已 PASS（含密钥扫描），但 build-iso 在 `Resolve authoritative ISO name and path` 失败。
+* 根因：workflow python one-liner 使用 `from lxos_meta import ...`，但云端 shell 没有 `PYTHONPATH=tools`，报 `ModuleNotFoundError: No module named 'lxos_meta'`。
+* 级联问题：APT provenance 阶段把第二个证据路径作为裸位置参数传给 `ci_stage_status.py`，报 `unrecognized arguments`。
+* 已修复：顶层 `env` 增加 `PYTHONPATH: tools`；APT 步骤改为两个独立的 `--evidence` 参数；新增 workflow 回归测试。全量门禁：pytest 493 passed，ruff/format/mypy/doc/project PASS。
+* 旧 run #1 `46373731064` 因环境审批与 Wait timer 卡住，已经审批/取消后释放并发槽；旧 run 使用修复前 commit，失败不构成有效云端证据。
+* 因此真实云端 Path A/B、最终 Artifact SHA256 仍未取得，相关状态维持 NOT VERIFIED；修复后需重新手动触发 ISO Build workflow。

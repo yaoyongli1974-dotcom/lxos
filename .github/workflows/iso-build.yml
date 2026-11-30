@@ -25,6 +25,7 @@ permissions:
 env:
   CI_STATES_DIR: build/test/reports/states
   LXOS_BUILD_ID: ${{ github.run_id }}-a${{ github.run_attempt }}-${{ github.sha }}
+  PYTHONPATH: tools
 
 concurrency:
   group: iso-build-${{ github.ref }}
@@ -600,7 +601,7 @@ jobs:
             --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
             --method "read-only S0-S4 evidence integrity audit of package-manifest.json" \
             --evidence build/iso/package-manifest.json \
-            build/iso/apt-provenance-verification.json \
+            --evidence build/iso/apt-provenance-verification.json \
             --error-summary "apt provenance audit rc=${rc}" \
             --details "No provenance grade is upgraded; missing evidence stays NOT VERIFIED"
           exit "$rc"

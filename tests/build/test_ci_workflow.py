@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -298,3 +299,26 @@ def test_final_upload_requires_every_prior_gate_success() -> None:
         step_id = step.get("id")
         if step_id:
             assert f"steps.{step_id}.outcome == 'success'" in condition, step_id
+
+
+def test_workflow_exports_tools_on_pythonpath() -> None:
+    env = _workflow().get("env", {})
+    assert str(env.get("PYTHONPATH", "")).split(os.pathsep) == ["tools"]
+
+
+def test_apt_provenance_evidence_flags_are_repeatable() -> None:
+    step = next(
+        s for s in _steps(_workflow()["jobs"]["build-iso"]) if s.get("id") == "apt-provenance"
+    )
+    run = str(step.get("run", ""))
+    assert re.search(
+        r"^\s*--evidence\s+build/iso/package-manifest\.json[\\\s]*$", run, re.MULTILINE
+    )
+    assert re.search(
+        r"^\s*--evidence\s+build/iso/apt-provenance-verification\.json[\\\s]*$",
+        run,
+        re.MULTILINE,
+    )
+    assert not re.search(
+        r"^\s+build/iso/apt-provenance-verification\.json[\\\s]*$", run, re.MULTILINE
+    )
