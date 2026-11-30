@@ -216,7 +216,7 @@ jobs:
             echo "== apt install (disposable runner only) =="
             sudo apt-get update
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-              live-build debootstrap xorriso squashfs-tools qemu-system-x86 ovmf
+              live-build debootstrap xorriso squashfs-tools qemu-system-x86 ovmf isolinux syslinux-common syslinux
             echo "== tool versions =="
             lb --version
             debootstrap --version | head -n 1

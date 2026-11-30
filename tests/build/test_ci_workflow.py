@@ -486,3 +486,10 @@ def test_build_execution_verification_lifecycle_is_started() -> None:
     assert start is not None
     assert stage is not None
     assert start.start() < stage.start()
+
+
+def test_build_image_bootloader_packages_are_installed() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    assert "apt-get install -y --no-install-recommends" in workflow
+    for package in ("isolinux", "syslinux-common", "syslinux"):
+        assert package in workflow

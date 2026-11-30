@@ -147,3 +147,13 @@ Run ID `46432218107`（workflow_dispatch，attempt 1，commit `5b896113f2b1fb48a
 修复：`config/live-build/auto/config` 改用 `--security=false` 关闭旧版 live-build 的错误默认 security 行；新增 `config/live-build/config/archives/lxos-security.list.chroot`，显式写入 `deb http://security.debian.org/debian-security @DISTRIBUTION@-security @ARCHIVE_AREAS@`（及 deb-src），在任何 live-build 版本下都使用正确的 `trixie-security` suite，不降低安全更新门禁。新增 `tests/build/test_build_config.py::test_security_suite_uses_explicit_debian_security_list`，断言 `--security=false`、禁用 `--security=true`、自定义 security list 使用 `@DISTRIBUTION@-security` 且无 `trixie/updates`。全量门禁：pytest 531 passed，ruff check/format PASS，mypy Success (25 files)，doc-check PASS，project-check PASS。
 
 云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。
+
+### 6h 云端 run #11 的失败与修复（真实证据）
+
+Run ID `46451925160`（workflow_dispatch，attempt 1，commit `bc4d0851f10971fd75a4c406186b20d37cf964a8`，created 2026-11-30T15:34:43Z）整体 FAILURE。static-check SUCCESS；build-iso job `141964815442` 在步骤 1–11（含 `Real live-build configuration check`、`Freeze source identity`、`Capture typed build environment schema`、`build_execution_verification` 正确 start/PASS）全部 SUCCESS 后，`Build ISO` 失败。任务日志显示根因：`cp: cannot stat '/root/isolinux/isolinux.bin'` 与 `cp: cannot stat '/root/isolinux/vesamenu.c32'`，即云端 runner 缺少 isolinux 引导包，live-build 的 bootloader symlink 悬空，`/root/isolinux` 未填充。
+
+排查确认：Debian trixie 的 `syslinux` 包不含 `isolinux.bin`；`syslinux-common` 含 `vesamenu.c32` 等 c32 模块但不含 `isolinux.bin`；`isolinux.bin` 由独立 `isolinux` 包提供。修复：在 `.github/workflows/iso-build.yml` 的构建依赖 apt 安装列表中追加 `isolinux syslinux-common syslinux`，保证 bootloader 文件真实存在，不降低任何构建或验证门禁。新增 `tests/build/test_ci_workflow.py::test_build_image_bootloader_packages_are_installed`。
+
+全量门禁：pytest 532 passed，ruff check/format PASS，mypy Success (25 files)，doc-check PASS，project-check PASS。
+
+云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。
