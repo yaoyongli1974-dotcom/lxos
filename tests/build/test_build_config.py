@@ -121,3 +121,9 @@ def test_security_suite_uses_explicit_debian_security_list() -> None:
     assert "@DISTRIBUTION@-security" in content
     assert "@ARCHIVE_AREAS@" in content
     assert "trixie/updates" not in content
+
+
+def test_isolinux_bootloader_is_in_tracked_chroot_package_list() -> None:
+    base = ROOT / "config" / "live-build" / "config" / "package-lists" / "lxos-base.list.chroot"
+    content = base.read_text(encoding="utf-8")
+    assert "isolinux" in content

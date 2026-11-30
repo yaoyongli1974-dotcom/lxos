@@ -157,3 +157,12 @@ Run ID `46451925160`（workflow_dispatch，attempt 1，commit `bc4d0851f10971fd7
 全量门禁：pytest 532 passed，ruff check/format PASS，mypy Success (25 files)，doc-check PASS，project-check PASS。
 
 云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。
+
+
+### 6i 云端 run #12 的失败与修复（真实证据）
+
+Run ID `46455352057`（workflow_dispatch，attempt 1，commit `2a9a677b9ca693a7d32c0df4adde472fd05f9706`，created 2026-11-30T15:52:40Z）整体 FAILURE。static-check `141976728432` SUCCESS；build-iso job `141976895087` FAILED；release-gate `141980904604` FAILED as dependent。与 run #11 相同，`Build ISO` 阶段失败于 `cp: cannot stat '/root/isolinux/isolinux.bin'` 与 `cp: cannot stat '/root/isolinux/vesamenu.c32'`，随后 `make: *** [Makefile:96: iso-build] Error 1`。此前所有前置阶段（含 `live_build_config_check`、`Freeze source identity`、`Capture typed build environment schema`、`build_execution_verification` start/PASS）均为 SUCCESS。根因进一步确认：`isolinux` / `syslinux-common` 仅装到宿主 runner 不足以解析 live-build bootloader 的 chroot 内符号链接目标；必须在 chroot 包列表中安装提供 `/usr/lib/ISOLINUX/isolinux.bin` 的 `isolinux` 包。
+
+修复：将 `isolinux` 追加到**已跟踪**的 `config/live-build/config/package-lists/lxos-base.list.chroot`，使 chroot 内存在 bootloader 符号链接目标，不降低任何门禁。此前误改的 `live.list.chroot` 被 `.gitignore` 忽略、未被 git 跟踪，因此不会进入云端；已更正。新增 `tests/build/test_build_config.py::test_isolinux_bootloader_is_in_tracked_chroot_package_list`，断言该已跟踪列表显式包含 `isolinux`。全量门禁：pytest 533 passed，ruff check/format PASS，mypy Success (25 files)，doc-check PASS，project-check PASS。
+
+云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。
