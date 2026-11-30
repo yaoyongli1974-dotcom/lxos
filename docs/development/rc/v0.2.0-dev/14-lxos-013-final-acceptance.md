@@ -16,13 +16,20 @@
 
 ## 真实验证结果
 
-* `pytest -q`：**486 passed in 28.99s**。
+* `pytest -q`：**490 passed in 29.05s**。
 * `ruff check src tests tools`：All checks passed。
 * `mypy`：Success，25 source files。
 * `doc_check.py` / `project_check.py`：Overall PASS。
 * Workflow PyYAML 解析：3 jobs；release-gate 步骤顺序为
   `Checkout → Set up Python → env-protection → Download → artifact-verify → path-probe → release-gate → release-secret-scan → Upload reports → Upload final ISO`。
   环境保护验证确实先于任何验证密钥使用。
+
+## 本地继续加固补充
+
+后续本地加固新增 `release_key_boundary` 检查：环境验证必须先于任何发布验证密钥使用，且密钥临时文件
+必须使用 `$RUNNER_TEMP`、`umask`、`trap` 与 `chmod 600`；缺失或顺序错误一律 FAIL/NOT VERIFIED。
+全部原有测试保留，新增用例后环境验证测试 44 passed、全量 pytest 490 passed。详见
+`lxos-013-07-local-hardening.md`。该项为代码/测试层 PASS，不代表云端或平台配置 PASS。
 
 ## 平台与云端 blocker（真实 API 输出）
 

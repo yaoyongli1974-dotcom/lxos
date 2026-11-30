@@ -30,6 +30,14 @@ jobs:
     environment:
       name: lxos-release-gate
     steps:
+      - name: Verify protected environment configuration
+        id: env-protection
+        run: |
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/lxos-attestation-verify.key"
+          trap 'rm -f "$KEY_FILE"' EXIT INT TERM HUP
+          chmod 600 "$KEY_FILE"
+          python tools/environment_protection_verify.py --repo example/repo
       - name: Evaluate gate
         env:
           LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
@@ -87,6 +95,7 @@ def test_fully_protected_environment_passes() -> None:
         "current_branch_allowed": "PASS",
         "verify_key_isolation": "PASS",
         "gate_error_handling": "PASS",
+        "release_key_boundary": "PASS",
     }
     assert all(set(check) == {"name", "status", "detail"} for check in report["checks"])
 
@@ -199,8 +208,8 @@ def test_release_job_missing_secret_reference_fails() -> None:
     ["    continue-on-error: true\n", "        run: python tools/release_gate.py || true\n"],
 )
 def test_workflow_swallowing_gate_error_fails(swallow: str) -> None:
-    anchor = "    steps:\n      - name: Evaluate gate\n"
-    changed = WORKFLOW.replace(anchor, f"    steps:\n{swallow}      - name: Evaluate gate\n")
+    anchor = "      - name: Evaluate gate\n"
+    changed = WORKFLOW.replace(anchor, f"{swallow}      - name: Evaluate gate\n")
     report = _verify(_api_document(), changed)
     assert _statuses(report)["gate_error_handling"] == "FAIL"
     assert report["overall"] == "FAIL"
@@ -426,6 +435,7 @@ def test_fully_protected_pass_still_works_with_bindings() -> None:
         "current_branch_allowed": "PASS",
         "verify_key_isolation": "PASS",
         "gate_error_handling": "PASS",
+        "release_key_boundary": "PASS",
     }
     for field in BINDING_FIELDS:
         assert report[field] == BINDINGS[field]
@@ -562,3 +572,50 @@ def test_cli_404_with_bindings_never_echoes_token(
     assert report["run_attempt"] == "4"
     assert TOKEN not in serialized
     assert calls[0][2] == "repos/yaoyongli1974-dotcom/lxos/environments/lxos-release-gate"
+
+
+_ENV_STEP = """      - name: Verify protected environment configuration
+        id: env-protection
+        run: |
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/lxos-attestation-verify.key"
+          trap 'rm -f "$KEY_FILE"' EXIT INT TERM HUP
+          chmod 600 "$KEY_FILE"
+          python tools/environment_protection_verify.py --repo example/repo
+"""
+
+_GATE_STEP = """      - name: Evaluate gate
+        env:
+          LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
+        run: python tools/release_gate.py
+"""
+
+
+def test_release_key_boundary_fails_without_environment_verification() -> None:
+    workflow = WORKFLOW.replace(_ENV_STEP, "")
+    report = _verify(_api_document(), workflow=workflow)
+    assert _statuses(report)["release_key_boundary"] == "FAIL"
+    assert report["overall"] == "FAIL"
+
+
+def test_release_key_boundary_fails_when_verification_follows_key_use() -> None:
+    workflow = WORKFLOW.replace(_ENV_STEP + _GATE_STEP, _GATE_STEP + _ENV_STEP)
+    assert workflow != WORKFLOW
+    report = _verify(_api_document(), workflow=workflow)
+    assert _statuses(report)["release_key_boundary"] == "FAIL"
+    assert report["overall"] == "FAIL"
+
+
+def test_release_key_boundary_fails_without_temp_file_hygiene() -> None:
+    workflow = WORKFLOW.replace("umask 077\n", "")
+    report = _verify(_api_document(), workflow=workflow)
+    assert _statuses(report)["release_key_boundary"] == "FAIL"
+    assert report["overall"] == "FAIL"
+
+
+def test_release_key_boundary_not_verified_without_key_use() -> None:
+    workflow = WORKFLOW.replace(
+        "          LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}\n", ""
+    )
+    report = _verify(_api_document(), workflow=workflow)
+    assert _statuses(report)["release_key_boundary"] == "NOT_VERIFIED"

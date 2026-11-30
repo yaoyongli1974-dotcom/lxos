@@ -54,6 +54,7 @@ _CHECK_NAMES = (
     "current_branch_allowed",
     "verify_key_isolation",
     "gate_error_handling",
+    "release_key_boundary",
 )
 
 
@@ -259,6 +260,65 @@ def _declares_environment(block: str, environment: str) -> bool:
     return False
 
 
+def _release_key_boundary(block: str) -> dict[str, str]:
+    """Check env verification happens before any use of the verify key."""
+    if not block:
+        return _check("release_key_boundary", NOT_VERIFIED, "release-gate job not found")
+    if VERIFY_KEY_NAME not in block:
+        return _check(
+            "release_key_boundary",
+            NOT_VERIFIED,
+            "release-gate job does not reference the verification secret",
+        )
+    lines = block.splitlines()
+    starts = [
+        index for index, line in enumerate(lines) if re.match(r"^\s+-\s+(?:name|uses|run):", line)
+    ]
+    if not starts:
+        starts = [0]
+    steps: list[str] = []
+    for position, begin in enumerate(starts):
+        finish = starts[position + 1] if position + 1 < len(starts) else len(lines)
+        steps.append("\n".join(lines[begin:finish]))
+    key_steps = [index for index, step in enumerate(steps) if VERIFY_KEY_NAME in step]
+    if not key_steps:
+        return _check(
+            "release_key_boundary",
+            NOT_VERIFIED,
+            "no step in release-gate uses the verification secret",
+        )
+    verifier_steps = [
+        index for index, step in enumerate(steps) if "environment_protection_verify.py" in step
+    ]
+    if not verifier_steps:
+        return _check(
+            "release_key_boundary",
+            FAIL,
+            "no environment-protection verification step runs before key use",
+        )
+    first_key = min(key_steps)
+    if min(verifier_steps) >= first_key:
+        return _check(
+            "release_key_boundary",
+            FAIL,
+            "verification key is used before environment protection is verified",
+        )
+    hygiene = ("$RUNNER_TEMP", "umask", "trap", "chmod 600")
+    missing = [item for item in hygiene if item not in block]
+    if missing:
+        return _check(
+            "release_key_boundary",
+            FAIL,
+            "verification key temp-file hygiene missing: " + ", ".join(missing),
+        )
+    return _check(
+        "release_key_boundary",
+        PASS,
+        "environment protection verified before key use; key uses isolated, "
+        "minimal-permission temp file with cleanup",
+    )
+
+
 def _workflow_checks(workflow_text: str) -> list[dict[str, str]]:
     blocks = _job_blocks(workflow_text)
     build = blocks.get("build-iso", "")
@@ -301,7 +361,7 @@ def _workflow_checks(workflow_text: str) -> list[dict[str, str]]:
         error_handling = _check(
             "gate_error_handling", PASS, "release-gate job does not swallow failures"
         )
-    return [isolation, error_handling]
+    return [isolation, error_handling, _release_key_boundary(gate)]
 
 
 def verify_environment(
