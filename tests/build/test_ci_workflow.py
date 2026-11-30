@@ -147,6 +147,86 @@ def test_upload_paths_exclude_key_material() -> None:
         assert pattern in text
 
 
+def test_build_job_exposes_cross_job_outputs() -> None:
+    job = _workflow()["jobs"]["build-iso"]
+    outputs = job.get("outputs", {})
+    for key in ("version", "commit", "short", "date", "evidence_artifact", "final_artifact"):
+        assert key in outputs, key
+        assert "steps.meta.outputs" in str(outputs[key]), key
+
+
+def test_release_job_uses_needs_outputs_not_invalid_step_outputs() -> None:
+    release_text = "".join(str(step) for step in _steps(_workflow()["jobs"]["release-gate"]))
+    assert "steps.meta.outputs" not in release_text
+    for key in ("evidence_artifact", "commit", "version", "final_artifact"):
+        assert f"needs.build-iso.outputs.{key}" in release_text
+
+
+def test_download_replaces_recomputed_name_and_verifies_identity() -> None:
+    release_steps = _steps(_workflow()["jobs"]["release-gate"])
+    download = next(
+        s for s in release_steps if s.get("name") == "Download cross-job evidence artifact"
+    )
+    verify = next(s for s in release_steps if s.get("id") == "artifact-verify")
+    download_run = str(download.get("run", ""))
+    verify_run = str(verify.get("run", ""))
+    assert "--dir build" in download_run
+    assert "downloaded" not in download_run
+    assert "date -u" not in download_run
+    assert "tools/artifact_manifest.py verify" in verify_run
+    assert "--index build/release/artifact-index.json" in verify_run
+    assert "--expected-iso" in verify_run
+
+
+def test_artifact_index_globs_are_build_relative() -> None:
+    steps = _steps(_workflow()["jobs"]["build-iso"])
+    index = next(s for s in steps if s.get("id") == "artifact-index")
+    run = str(index.get("run", ""))
+    assert "build/iso/*.iso" not in run
+    assert "iso/*.iso" in run
+    assert "release/reproducibility.json" in run
+    verify = next(
+        s for s in _steps(_workflow()["jobs"]["release-gate"]) if s.get("id") == "artifact-verify"
+    )
+    assert "--root ." in str(verify.get("run", ""))
+
+
+def test_environment_protection_is_a_hard_gate() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    env_step = next(s for s in steps if s.get("id") == "env-protection")
+    run = str(env_step.get("run", ""))
+    assert "tools/environment_protection_verify.py" in run
+    assert "--environment lxos-release-gate" in run
+    assert "set -euo pipefail" in run
+
+
+def test_dual_path_probe_runs_both_blocking_and_success_paths() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    probe = next(s for s in steps if s.get("id") == "path-probe")
+    run = str(probe.get("run", ""))
+    assert "tools/release_gate_path_probe.py" in run
+    assert "--evidence-root build" in run
+    assert "release-gate-paths.json" in run
+    assert "set -euo pipefail" in run
+
+
+def test_final_upload_requires_every_release_gate() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    final = next(
+        s for s in steps if str(s.get("name", "")).startswith("Upload final validated ISO")
+    )
+    condition = str(final.get("if", ""))
+    for gate in (
+        "steps.artifact-verify.outcome == 'success'",
+        "steps.path-probe.outcome == 'success'",
+        "steps.release-gate.outcome == 'success'",
+        "steps.env-protection.outcome == 'success'",
+        "steps.release-secret-scan.outcome == 'success'",
+        "needs.build-iso.outputs.final_artifact",
+    ):
+        assert gate in condition or gate in str(final), gate
+
+
 def test_scan_report_filenames_do_not_trip_the_scanner() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     outputs = re.findall(r"--output\s+build/test/reports/([^\s\\]+)", text)

@@ -142,6 +142,13 @@ jobs:
     needs: static-check
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      short: ${{ steps.meta.outputs.short }}
+      date: ${{ steps.meta.outputs.date }}
+      evidence_artifact: ${{ steps.meta.outputs.evidence_artifact }}
+      final_artifact: ${{ steps.meta.outputs.final_artifact }}
 
     steps:
       - name: Checkout
@@ -173,10 +180,17 @@ jobs:
       - name: Resolve artifact metadata
         id: meta
         run: |
-          echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
-          echo "commit=${{ github.sha }}" >> "$GITHUB_OUTPUT"
-          echo "short=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
-          echo "date=$(date -u +%Y%m%dT%H%M%SZ)" >> "$GITHUB_OUTPUT"
+          VERSION=$(cat VERSION)
+          SHORT="${GITHUB_SHA:0:8}"
+          DATE=$(date -u +%Y%m%dT%H%M%SZ)
+          {
+            echo "version=$VERSION"
+            echo "commit=${{ github.sha }}"
+            echo "short=$SHORT"
+            echo "date=$DATE"
+            echo "evidence_artifact=lxos-evidence-${VERSION}-amd64-${SHORT}-${DATE}-r${{ github.run_id }}-a${{ github.run_attempt }}"
+            echo "final_artifact=lxos-${VERSION}-amd64-${SHORT}-${DATE}-r${{ github.run_id }}-a${{ github.run_attempt }}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download static stage evidence
         uses: actions/download-artifact@v4
@@ -762,6 +776,70 @@ jobs:
             --path build/release \
             --output build/test/reports/upload-scan-build.json
 
+      - name: Create artifact identity index for cross-job handoff
+        id: artifact-index
+        run: |
+          set -euo pipefail
+          mkdir -p build/release
+          FILES=()
+          while IFS= read -r pattern; do
+            for file in $pattern; do
+              if [ -f "$file" ] && [ ! -L "$file" ]; then FILES+=("$file"); fi
+            done
+          done <<'PATTERNS'
+          iso/*.iso
+          iso/*.sha256
+          iso/build-info.json
+          iso/package-manifest.json
+          iso/package-manifest.txt
+          iso/validation-report.json
+          iso/build-identity.json
+          iso/execution-evidence.json
+          iso/ci-metadata.json
+          iso/artifact-binding.json
+          iso/apt-provenance-verification.json
+          iso/canonical-qemu/reports/*.json
+          iso/runtime-evidence/runtime-evidence.json
+          iso/runtime-evidence/*.ppm
+          test/reports/stage-*.json
+          test/reports/states/*.json
+          test/reports/ci-stage-state-report.json
+          test/reports/ci-recovery-report.json
+          test/reports/ci-evidence-verification.json
+          test/reports/ci-acceptance-summary.json
+          test/reports/execution-verification.json
+          test/reports/upload-scan-build.json
+          release/build-environment.json
+          release/reproducibility.json
+          test/reports/qemu-*.log
+          PATTERNS
+          ARGS=()
+          for file in "${FILES[@]}"; do ARGS+=(--path "$file"); done
+          ARCH=$(python -c "from lxos_meta import ARCHITECTURE; print(ARCHITECTURE)")
+          python tools/artifact_manifest.py create \
+            --root . \
+            --artifact-name "${{ steps.meta.outputs.evidence_artifact }}" \
+            --commit "${{ github.sha }}" \
+            --version "$(cat VERSION)" \
+            --architecture "$ARCH" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --workflow "${{ github.workflow }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            "${ARGS[@]}" \
+            --output build/release/artifact-index.json
+          python tools/artifact_manifest.py verify \
+            --root . \
+            --artifact-name "${{ steps.meta.outputs.evidence_artifact }}" \
+            --commit "${{ github.sha }}" \
+            --version "$(cat VERSION)" \
+            --architecture "$ARCH" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --workflow "${{ github.workflow }}" \
+            --build-id "$LXOS_BUILD_ID" \
+            --index build/release/artifact-index.json
+
       - name: Stage validated build evidence for release gate
         if: ${{ steps.secret-scan.outcome == 'success' && steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' && steps.artifact-binding.outcome == 'success' }}
         uses: actions/upload-artifact@v4
@@ -792,6 +870,7 @@ jobs:
             build/test/reports/upload-scan-build.json
             build/release/build-environment.json
             build/release/reproducibility.json
+            build/release/artifact-index.json
             build/test/reports/qemu-*.log
             !**/*.key
             !**/attestation*
@@ -834,18 +913,58 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Download validated build artifacts
+      - name: Download cross-job evidence artifact
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          VERSION=$(cat VERSION)
-          SHORT="${GITHUB_SHA:0:8}"
-          DATE=$(date -u +%Y%m%d)
-          NAME="lxos-evidence-${VERSION}-amd64-${SHORT}-${DATE}-r${{ github.run_id }}-a${{ github.run_attempt }}"
-          echo "Downloading artifact $NAME"
+          mkdir -p build
+          echo "Downloading artifact ${{ needs.build-iso.outputs.evidence_artifact }}"
           gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" \
-            --name "$NAME" --dir downloaded
+            --name "${{ needs.build-iso.outputs.evidence_artifact }}" --dir build
+
+      - name: Verify downloaded artifact identity and completeness
+        id: artifact-verify
+        run: |
+          set -euo pipefail
+          ARCH=$(python -c "from lxos_meta import ARCHITECTURE; print(ARCHITECTURE)")
+          BUILD_ID=$(python -c "import json; print(json.load(open('build/iso/build-identity.json'))['build_id'])")
+          python tools/artifact_manifest.py verify \
+            --root . \
+            --artifact-name "${{ needs.build-iso.outputs.evidence_artifact }}" \
+            --commit "${{ needs.build-iso.outputs.commit }}" \
+            --version "${{ needs.build-iso.outputs.version }}" \
+            --architecture "$ARCH" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --workflow "${{ github.workflow }}" \
+            --build-id "$BUILD_ID" \
+            --index build/release/artifact-index.json \
+            --expected-iso "build/iso/${{ needs.build-iso.outputs.version }}-amd64.iso"
+
+      - name: Execute release gate blocking and success paths
+        id: path-probe
+        env:
+          LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/lxos-attestation-verify.key"
+          trap 'rm -f "$KEY_FILE"' EXIT INT TERM HUP
+          KEY_ARGS=""
+          if [ -n "${LXOS_ATTESTATION_VERIFY_KEY:-}" ]; then
+            printf '%s' "$LXOS_ATTESTATION_VERIFY_KEY" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            KEY_ARGS="--attestation-key $KEY_FILE"
+          fi
+          python tools/release_gate_path_probe.py \
+            --evidence-root build \
+            --commit "${{ github.sha }}" \
+            --workflow "${{ github.workflow }}" \
+            $KEY_ARGS \
+            --output build/test/reports/release-gate-paths.json
+          cat build/test/reports/release-gate-paths.json
+
       - name: Evaluate unified release gate
         id: release-gate
         env:
@@ -853,17 +972,15 @@ jobs:
         run: |
           set -uo pipefail
           umask 077
-          VERIFY_KEY_FILE="$RUNNER_TEMP/lxos-attestation-verify.key"
+          VERIFY_KEY_FILE="$RUNNER_TEMP/lxos-attestation-verify-gate.key"
           trap 'rm -f "$VERIFY_KEY_FILE"' EXIT INT TERM HUP
-          mkdir -p build/release build/iso build/test/reports
-          if [ -d downloaded ]; then cp -a downloaded/. .; fi
           GATE_ARGS=""
           if [ -n "${LXOS_ATTESTATION_VERIFY_KEY:-}" ]; then
             printf '%s' "$LXOS_ATTESTATION_VERIFY_KEY" > "$VERIFY_KEY_FILE"
             chmod 600 "$VERIFY_KEY_FILE"
             GATE_ARGS="--attestation-key $VERIFY_KEY_FILE"
           fi
-          ISO_NAME="lxos-$(cat VERSION)-amd64.iso"
+          ISO_NAME=$(python -c "from pathlib import Path; from lxos_meta import iso_filename; print(iso_filename(Path('.')))")
           python tools/release_gate.py --root . $GATE_ARGS \
             --expected-commit "${{ github.sha }}" \
             --expected-workflow "${{ github.workflow }}" \
@@ -872,6 +989,20 @@ jobs:
           gate_rc=$?
           cat build/release/release-gate.json
           exit "$gate_rc"
+
+      - name: Verify protected environment configuration
+        id: env-protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python tools/environment_protection_verify.py \
+            --repo "${{ github.repository }}" \
+            --environment lxos-release-gate \
+            --ref "${{ github.ref_name }}" \
+            --workflow .github/workflows/iso-build.yml \
+            --output build/test/reports/environment-protection.json
+          cat build/test/reports/environment-protection.json
       - name: Scan release gate evidence for secrets
         id: release-secret-scan
         if: always()
@@ -890,6 +1021,9 @@ jobs:
           name: lxos-release-gate-${{ github.run_id }}-a${{ github.run_attempt }}
           path: |
             build/release/release-gate.json
+            build/release/artifact-index.json
+            build/test/reports/release-gate-paths.json
+            build/test/reports/environment-protection.json
             build/test/reports/upload-scan-release.json
             !**/*.key
             !**/attestation*
@@ -899,10 +1033,10 @@ jobs:
           retention-days: 30
 
       - name: Upload final validated ISO (gate RELEASE_READY only)
-        if: ${{ success() && steps.release-gate.outcome == 'success' && steps.release-secret-scan.outcome == 'success' }}
+        if: ${{ success() && steps.artifact-verify.outcome == 'success' && steps.path-probe.outcome == 'success' && steps.release-gate.outcome == 'success' && steps.env-protection.outcome == 'success' && steps.release-secret-scan.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: lxos-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          name: ${{ needs.build-iso.outputs.final_artifact }}
           path: |
             build/iso/*.iso
             build/iso/*.sha256
