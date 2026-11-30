@@ -435,3 +435,15 @@ def test_final_artifact_sha256_verification_is_a_hard_gate() -> None:
     assert "${{ needs.build-iso.outputs.iso_name }}.sha256" in paths
     assert "always()" not in str(upload.get("if", ""))
     assert "steps.release-secret-scan.outcome == 'success'" in str(upload.get("if", ""))
+
+
+def test_no_bare_multi_path_evidence_arguments() -> None:
+    for job_name, job in _workflow()["jobs"].items():
+        for step in _steps(job):
+            run = str(step.get("run", ""))
+            for line in run.splitlines():
+                cleaned = line.strip().rstrip("\\").strip()
+                if not cleaned.startswith("--evidence "):
+                    continue
+                parts = cleaned.split()
+                assert len(parts) == 2, (job_name, step.get("name"), cleaned)

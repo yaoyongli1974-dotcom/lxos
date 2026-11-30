@@ -53,6 +53,23 @@
 
 需要在 `fix/lxos-014-environment-key-zero-access` 分支手动触发一次新的 ISO Build workflow，并上报新 Run ID/Attempt，才能采集上述证据。
 
+## 6b. 真实云端 run 46398471136 失败与修复
+
+用户手动触发的新 run `46398471136`（workflow_dispatch，commit `c0328124`，created `2026-11-30T10:16:38Z`）整体 FAILURE。static-check SUCCESS，其中密钥扫描通过（目录误报修复生效）；build-iso 在 `Build ISO` 步骤失败。
+
+真实根因：
+
+1. live-build `3.0~a57-1`（ubuntu-24.04 runner）不支持 `config/live-build/auto/config` 中五个 flag：`--chroot-squashfs-compression-type=zstd`、`--bootloaders=syslinux grub-efi`、`--uefi-secure-boot=disable`、`--updates=true`、`--image-name=lxos`。本地 `/usr/bin/lb config --help` 支持这五个 flag，因此之前本地测试未暴露。
+2. 多个 `ci_stage_status.py` 调用把两个证据路径写在同一个 `--evidence` 后面，runner 报 `unrecognized arguments`，掩盖了真实构建失败。
+
+已修复（本地，待云端复验）：
+
+* `config/live-build/auto/config` 新增 `lb_supports_option()`，仅当当前 `lb config --help` 支持时才追加上述五个 flag；`bash -n` 通过。
+* `.github/workflows/iso-build.yml` 把所有多路径 `--evidence` 改为可重复的 `--evidence PATH`；YAML 解析通过。
+* 新增回归测试 `tests/build/test_build_config.py::test_unsupported_live_build_flags_are_conditional` 与 `tests/build/test_ci_workflow.py::test_no_bare_multi_path_evidence_arguments`；定向测试 40 passed。
+
+该 run 仍使用修复前代码，不能作为 Path A/B 通过证据。Path A/B 与最终 SHA256 继续保持 NOT VERIFIED，需在修复推送后重新手动触发。
+
 ## 7. 最终状态
 
 | 项目 | 状态 |

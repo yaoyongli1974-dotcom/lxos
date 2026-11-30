@@ -77,14 +77,16 @@ jobs:
             --stage YAML_VALID --status "$status" \
             --method "yaml.safe_load on every .github/workflows/*.yml" \
             --output build/test/reports/stage-YAML_VALID.json \
-            --evidence .github/workflows/iso-build.yml .github/workflows/ci.yml \
+            --evidence .github/workflows/iso-build.yml \
+            --evidence .github/workflows/ci.yml \
             --details "Parsed all workflow YAML files; rc=${rc}" \
             --commit "${{ github.sha }}"
           python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
             --dir "$CI_STATES_DIR" --stage YAML_VALID --commit "${{ github.sha }}" \
             --build-id "$LXOS_BUILD_ID" \
             --method "yaml.safe_load on every .github/workflows/*.yml" \
-            --evidence .github/workflows/iso-build.yml .github/workflows/ci.yml \
+            --evidence .github/workflows/iso-build.yml \
+            --evidence .github/workflows/ci.yml \
             --error-summary "YAML_VALID rc=${rc}" \
             --details "Parsed all workflow YAML files; rc=${rc}"
           exit "$rc"
@@ -330,14 +332,16 @@ jobs:
             --stage live_build_execution --status "$status" \
             --method "make iso-build (real lb build, no simulated ISO)" \
             --output build/test/reports/stage-live_build_execution.json \
-            --evidence build/test/reports/iso-build.log build/iso/build.log \
+            --evidence build/test/reports/iso-build.log \
+            --evidence build/iso/build.log \
             --details "ISO build execution rc=${rc}; artifact presence checked in later stage" \
             --commit "${{ github.sha }}"
           python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
             --dir "$CI_STATES_DIR" --stage live_build_execution --commit "${{ github.sha }}" \
             --build-id "$LXOS_BUILD_ID" \
             --method "make iso-build (real lb build, no simulated ISO); identity frozen before build" \
-            --evidence build/test/reports/iso-build.log build/iso/build.log \
+            --evidence build/test/reports/iso-build.log \
+            --evidence build/iso/build.log \
             build/iso/build-identity.json \
             --error-summary "live_build_execution rc=${rc} status=${status}" \
             --details "ISO build execution rc=${rc}; artifact presence checked in later stage"
@@ -406,14 +410,16 @@ jobs:
             --stage iso_artifact_validation --status "$status" \
             --method "xorriso ISO9660 file listing + separate kernel/initrd/squashfs checks" \
             --output build/test/reports/stage-iso_artifact_validation.json \
-            --evidence build/iso/validation-report.json build/test/reports/iso-validation.log \
+            --evidence build/iso/validation-report.json \
+            --evidence build/test/reports/iso-validation.log \
             --details "Structural validation only; it does not prove the system boots; rc=${rc}" \
             --commit "${{ github.sha }}"
           python tools/ci_stage_status.py "$([ "$status" = PASS ] && echo pass || echo fail)" \
             --dir "$CI_STATES_DIR" --stage iso_artifact_validation --commit "${{ github.sha }}" \
             --build-id "$LXOS_BUILD_ID" \
             --method "xorriso ISO9660 listing + kernel/initrd/squashfs checks" \
-            --evidence build/iso/validation-report.json build/test/reports/iso-validation.log \
+            --evidence build/iso/validation-report.json \
+            --evidence build/test/reports/iso-validation.log \
             --error-summary "iso_artifact_validation rc=${rc} status=${status}" \
             --details "Structural validation only; it does not prove the system boots; rc=${rc}"
           exit "$rc"
@@ -466,7 +472,8 @@ jobs:
             --stage qemu_uefi_boot_test --status "$status" \
             --method "boot-stage evidence from qemu-iso.json (process != firmware != kernel != live)" \
             --output build/test/reports/stage-qemu_uefi_boot_test.json \
-            --evidence build/test/reports/qemu-iso.json build/test/reports/qemu-test.log \
+            --evidence build/test/reports/qemu-iso.json \
+            --evidence build/test/reports/qemu-test.log \
             --details "QEMU test rc=${rc}; stage statuses are read from the report, not from process existence" \
             --commit "${{ github.sha }}"
           python tools/ci_stage_status.py stage \
@@ -725,7 +732,8 @@ jobs:
             --dir "$CI_STATES_DIR" --stage artifact_binding \
             --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
             --method "strong artifact binding with frozen identity and cloud CI metadata" \
-            --evidence build/iso/artifact-binding.json build/iso/build-identity.json \
+            --evidence build/iso/artifact-binding.json \
+            --evidence build/iso/build-identity.json \
             build/iso/ci-metadata.json \
             --error-summary "strong artifact binding rc=${rc}" \
             --details "Fail-closed checks across ISO, identity, manifest, reports and CI run"

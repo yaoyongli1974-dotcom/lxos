@@ -73,3 +73,17 @@ def test_config_never_disables_package_authentication() -> None:
     assert "--apt-secure=true" in text
     assert "--apt-secure false" not in text
     assert "apt-secure=false" not in text
+
+
+def test_unsupported_live_build_flags_are_conditional() -> None:
+    text = AUTO_CONFIG.read_text(encoding="utf-8")
+    assert "lb_supports_option()" in text
+    for flag in (
+        "--chroot-squashfs-compression-type=zstd",
+        "--bootloaders=${BOOTLOADERS}",
+        "--uefi-secure-boot=${UEFI_SECURE_BOOT}",
+        "--updates=true",
+        "--image-name=${LXOS_ISO_BASENAME}",
+    ):
+        assert flag in text
+        assert "if lb_supports_option" in text

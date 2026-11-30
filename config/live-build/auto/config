@@ -146,21 +146,16 @@ declare -a LB_ARGS=(
     "--firmware-chroot=false"
     "--firmware-binary=false"
     "--chroot-filesystem=squashfs"
-    "--chroot-squashfs-compression-type=zstd"
     "--checksums=sha256"
     "--linux-flavours=${ARCHITECTURE}"
-    "--bootloaders=${BOOTLOADERS}"
-    "--uefi-secure-boot=${UEFI_SECURE_BOOT}"
     "--mirror-bootstrap=${DEBIAN_MIRROR}"
     "--mirror-chroot=${DEBIAN_MIRROR}"
     "--mirror-binary=${DEBIAN_MIRROR}"
     "--mirror-chroot-security=${SECURITY_MIRROR}"
     "--mirror-binary-security=${SECURITY_MIRROR}"
     "--security=true"
-    "--updates=true"
     "--backports=false"
     "--cache=${CACHE}"
-    "--image-name=${LXOS_ISO_BASENAME}"
     "--iso-volume=${ISO_VOLUME}"
     "--iso-application=${ISO_APPLICATION}"
     "--iso-publisher=${ISO_PUBLISHER}"
@@ -168,6 +163,26 @@ declare -a LB_ARGS=(
     "--bootappend-live=${LIVE_BOOT_APPEND}"
     "--ignore-system-defaults"
 )
+
+lb_supports_option() {
+    lb config --help 2>&1 | grep -q -- "$1"
+}
+
+if lb_supports_option "--chroot-squashfs-compression-type"; then
+    LB_ARGS+=("--chroot-squashfs-compression-type=zstd")
+fi
+if lb_supports_option "--bootloaders"; then
+    LB_ARGS+=("--bootloaders=${BOOTLOADERS}")
+fi
+if lb_supports_option "--uefi-secure-boot"; then
+    LB_ARGS+=("--uefi-secure-boot=${UEFI_SECURE_BOOT}")
+fi
+if lb_supports_option "--updates"; then
+    LB_ARGS+=("--updates=true")
+fi
+if lb_supports_option "--image-name"; then
+    LB_ARGS+=("--image-name=${LXOS_ISO_BASENAME}")
+fi
 
 if [[ "$VERBOSE" == "1" ]]; then
     LB_ARGS+=("--verbose")
