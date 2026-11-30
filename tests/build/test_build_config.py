@@ -87,3 +87,9 @@ def test_unsupported_live_build_flags_are_conditional() -> None:
     ):
         assert flag in text
         assert "if lb_supports_option" in text
+
+
+def test_linux_packages_flag_is_explicit_and_conditional() -> None:
+    text = AUTO_CONFIG.read_text(encoding="utf-8")
+    assert 'if lb_supports_option "--linux-packages"' in text
+    assert 'LB_ARGS+=("--linux-packages=linux-image")' in text

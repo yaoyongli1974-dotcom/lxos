@@ -184,6 +184,9 @@ if lb_supports_option "--image-name"; then
     LB_ARGS+=("--image-name=${LXOS_ISO_BASENAME}")
 fi
 
+if lb_supports_option "--linux-packages"; then
+    LB_ARGS+=("--linux-packages=linux-image")
+fi
 if [[ "$VERBOSE" == "1" ]]; then
     LB_ARGS+=("--verbose")
 fi

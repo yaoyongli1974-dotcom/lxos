@@ -111,3 +111,15 @@ CLOUD_PATH_A / CLOUD_PATH_B / FINAL_ISO_SHA256_CONSISTENCY 仍为 NOT VERIFIED�
 * 剩余根因：`ci_stage_status.py` 的 `--evidence` 仍有裸位置参数（`ci-live-build-config.log`、`build-identity.json`、`execution-evidence.json`），产生 `unrecognized arguments`；级联 manifest 缺失。
 
 已在工作树将三处裸路径全部改为可重复的 `--evidence PATH`（替换计数 2/1/2），YAML 解析通过。全量门禁：pytest 526 passed，ruff/format/mypy(25) PASS。云端 Path A/B 与最终 ISO SHA256 仍未验证；必须在新 commit 上重新手动触发云端 run。
+
+### 6e. Real cloud run #7 and remaining fixes
+
+Real cloud run `46412803905` (manual `workflow_dispatch`, head `8e5687491a7f3a97015bbd4ad20206c42d472d06`) reached `live_build_config_check: PASS` and `Freeze source identity...` SUCCESS, confirming the earlier conditional live-build flags, repeatable `--evidence` flags, and identity-freeze reordering worked. `Build ISO` then failed with `E: Unable to locate package linux-amd64` from `lb_chroot_linux-image`: live-build `3.0~a57-1` defaults `LB_LINUX_PACKAGES` to `linux`, which with flavour `amd64` produces the invalid package `linux-amd64`. The workflow also tried to transition `build_execution_verification` without first calling `ci_stage_status.py start`, producing `ERROR: no state file for stage build_execution_verification; call 'start' first`.
+
+Fixes applied locally and covered by regression tests:
+- `config/live-build/auto/config` now appends `--linux-packages=linux-image` when the installed `lb config --help` supports that flag, so cloud live-build installs `linux-image-amd64` instead of `linux-amd64`. Local live-build keeps equivalent behavior.
+- `.github/workflows/iso-build.yml` now calls `ci_stage_status.py start --stage build_execution_verification` before the corresponding `stage`/`pass|fail` transitions, preserving the real lifecycle and blocking semantics.
+- Added `tests/build/test_build_config.py::test_linux_packages_flag_is_explicit_and_conditional` and `tests/build/test_ci_workflow.py::test_build_execution_verification_lifecycle_is_started`.
+
+Full gates after these fixes: `pytest -q` 528 passed, ruff check/format clean, mypy Success (25 files), doc-check PASS, project-check PASS. Real cloud Path A/B and final ISO SHA256 remain NOT VERIFIED until a fresh run on the new commit is completed.
+

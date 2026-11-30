@@ -372,6 +372,9 @@ jobs:
           fi
           evidence_status=NOT_VERIFIED
           if [ "$finalize_rc" -eq 0 ] && [ "$verify_rc" -eq 0 ]; then evidence_status=PASS; fi
+          python tools/ci_stage_status.py start \
+            --dir "$CI_STATES_DIR" --stage build_execution_verification \
+            --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           python tools/ci_stage_status.py stage \
             --stage build_execution_verification --status "$evidence_status" \
             --method "finalize and verify real exit codes must both be zero" \

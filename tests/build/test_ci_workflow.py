@@ -469,3 +469,20 @@ def test_identity_freeze_follows_live_config_generation() -> None:
     )
     build = next(index for index, name in enumerate(names) if name.startswith("Build ISO"))
     assert live < freeze < environment < build
+
+
+def test_build_execution_verification_lifecycle_is_started() -> None:
+    step = next(s for s in _steps(_workflow()["jobs"]["build-iso"]) if s.get("name") == "Build ISO")
+    run = str(step.get("run", ""))
+    start = re.search(
+        r"ci_stage_status\.py start\s*\\\s*\n\s*--dir \"\$CI_STATES_DIR\" "
+        r"--stage build_execution_verification",
+        run,
+    )
+    stage = re.search(
+        r"ci_stage_status\.py stage\s*\\\s*\n\s*--stage build_execution_verification",
+        run,
+    )
+    assert start is not None
+    assert stage is not None
+    assert start.start() < stage.start()
