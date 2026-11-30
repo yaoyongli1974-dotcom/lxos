@@ -89,6 +89,13 @@ def test_unsupported_live_build_flags_are_conditional() -> None:
         assert "if lb_supports_option" in text
 
 
+def test_debian_mode_is_locked_and_explicit() -> None:
+    text = AUTO_CONFIG.read_text(encoding="utf-8")
+    assert 'MODE="debian"' in text
+    assert '--mode=${MODE}' in text
+    assert 'lb_supports_option "--mode"' in text
+
+
 def test_debian_installer_flavour_has_compatible_fallback() -> None:
     text = AUTO_CONFIG.read_text(encoding="utf-8")
     assert "--debian-installer=false" in text

@@ -131,3 +131,11 @@ Run ID `46416495144`（workflow_dispatch，attempt 1，commit `bbf34a748b765aeac
 修复：`config/live-build/auto/config` 将 `--debian-installer` 改为条件式——仅当 `lb config --help` 声明支持 `none` 时追加 `--debian-installer=${DEBIAN_INSTALLER}`，否则追加 `--debian-installer=false`，不降低安装门禁。新增 `tests/build/test_build_config.py::test_debian_installer_flavour_has_compatible_fallback`。全量门禁：pytest 529 passed，ruff check PASS，mypy 25 files PASS，doc-check/project-check PASS。
 
 云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。
+
+### 6f 云端 run #9 的失败与修复（真实证据）
+
+Run ID `46420406109`（workflow_dispatch，attempt 1，commit `145592fc591e9fc786c44531f4f7ed698f86f3f2`，created 2026-11-30T12:37:22Z）整体 FAILURE。static-check SUCCESS；build-iso job `141853964979` 在步骤 1–11（含 `Real live-build configuration check`、`Freeze source identity`、`Capture typed build environment schema`、`build_execution_verification` 正确 start/PASS）全部 SUCCESS 后，`Build ISO` 失败。任务日志显示根因：`E: Unable to locate package syslinux-themes-ubuntu-oneiric` 与 `E: Unable to locate package gfxboot-theme-ubuntu`，即云端 live-build `3.0~a57-1` 在 Ubuntu runner 上以默认 ubuntu mode 注入 Ubuntu 专用主题包，而本构建应为 Debian trixie。
+
+修复：`config/live-build/auto/config` 增加锁定 `MODE="debian"`，并在 `lb_supports_option "--mode"` 时显式追加 `--mode=${MODE}`，不降低任何构建或验证门禁。新增 `tests/build/test_build_config.py::test_debian_mode_is_locked_and_explicit`。全量门禁：pytest 530 passed，ruff check/format PASS，mypy Success (25 files)，doc-check PASS，project-check PASS。
+
+云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。

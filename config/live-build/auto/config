@@ -33,6 +33,7 @@ INITSYSTEM="systemd"
 ARCHIVE_AREAS="main"
 DEBIAN_INSTALLER="none"
 SOURCE="false"
+MODE="debian"
 
 # Allowed environment overrides (validated below).
 DEBIAN_MIRROR="${LXOS_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
@@ -166,6 +167,10 @@ declare -a LB_ARGS=(
 lb_supports_option() {
     lb config --help 2>&1 | grep -q -- "$1"
 }
+
+if lb_supports_option "--mode"; then
+    LB_ARGS+=("--mode=${MODE}")
+fi
 
 if lb_supports_option "--chroot-squashfs-compression-type"; then
     LB_ARGS+=("--chroot-squashfs-compression-type=zstd")
