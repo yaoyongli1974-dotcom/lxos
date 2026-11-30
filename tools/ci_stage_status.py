@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -117,7 +118,9 @@ def _atomic_write_json(output: Path, document: dict[str, Any]) -> None:
     """Durably replace a JSON file without ever exposing a partial document.
 
     The temporary file is unique per process, flushed and fsynced before the
-    atomic rename, and is always removed if any step fails.
+    atomic rename.  Any failure (disk full, fsync error, failed replace,
+    interrupted process) leaves the previous document intact and removes the
+    temporary file; it is never published as evidence.
     """
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +136,10 @@ def _atomic_write_json(output: Path, document: dict[str, Any]) -> None:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
-    except OSError:
+    except BaseException:
+        # Covers OSError (fsync/replace/disk errors), serialisation errors and
+        # KeyboardInterrupt/SystemExit: a half-written temp file is never left
+        # behind for recovery to find.
         with contextlib.suppress(OSError):
             temporary.unlink()
         raise
@@ -150,21 +156,60 @@ class StageStateError(ValueError):
     """Raised for an illegal lifecycle transition or malformed state file."""
 
 
-@contextlib.contextmanager
-def state_lock(path: Path) -> Iterator[None]:
-    """Serialise writers of one stage attempt across processes.
+STATE_FILENAME_RE = re.compile(r"^state-(.+)\.attempt-(\d+)\.json$")
+GLOBAL_LOCK_NAME = ".ci-stage-global.lock"
+RECOVERY_REPORT_NAME = "ci-recovery-report.json"
 
-    The lock file is never the state file: an interrupted writer cannot damage
-    the durable state document, and a second process waits rather than racing.
-    """
-    lock_path = path.with_name(path.name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+@contextlib.contextmanager
+def _flock(path: Path, *, exclusive: bool = True) -> Iterator[None]:
+    """Hold an advisory file lock; the OS releases it even on SIGKILL."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         try:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def state_lock(path: Path) -> Iterator[None]:
+    """Serialise writers of one state file across processes.
+
+    The lock file is never the state file: an interrupted writer cannot damage
+    the durable state document, and a second process waits rather than racing.
+    """
+    with _flock(Path(path).with_name(Path(path).name + ".lock")):
+        yield
+
+
+@contextlib.contextmanager
+def stage_lock(directory: Path, stage: str) -> Iterator[None]:
+    """Serialise all attempts of one stage, including stale delayed writers.
+
+    A per-attempt lock alone cannot stop an old attempt from publishing after a
+    newer attempt exists, so every state mutation of a stage takes this lock.
+    """
+    with _flock(Path(directory) / f".state-{stage}.lock"):
+        yield
+
+
+@contextlib.contextmanager
+def _directory_lock(directory: Path, *, exclusive: bool) -> Iterator[None]:
+    """Shared for ordinary mutations, exclusive for recovery and injection.
+
+    The exclusive lock excludes every writer while a directory is scanned or
+    repaired; shared locks still allow different stages to proceed in parallel.
+    """
+    with _flock(Path(directory) / GLOBAL_LOCK_NAME, exclusive=exclusive):
+        yield
+
+
+def _stage_from_state_path(path: Path) -> str:
+    """Return the stage key guarded by ``stage_lock`` for a state file path."""
+    match = STATE_FILENAME_RE.fullmatch(Path(path).name)
+    return match.group(1) if match else Path(path).name
 
 
 def state_file(directory: Path, stage: str, attempt: int = 1) -> Path:
@@ -231,7 +276,7 @@ def create_state(
     blocked_by: str = "",
 ) -> dict[str, Any]:
     """Create a PENDING state for a stage attempt; never overwrite an attempt."""
-    with state_lock(state_file(directory, stage, attempt)):
+    with _directory_lock(directory, exclusive=False), stage_lock(directory, stage):
         return _create_state_unlocked(
             directory,
             stage,
@@ -260,6 +305,13 @@ def _create_state_unlocked(
     path = state_file(directory, stage, attempt)
     if path.exists():
         raise StageStateError(f"state already exists: {path}")
+    # A delayed writer must not resurrect an older attempt after a newer one
+    # has been opened, even if its own file is still missing.
+    latest = _max_attempt_on_disk(directory, stage)
+    if attempt < latest:
+        raise StageStateError(
+            f"stale attempt {attempt} for stage {stage}; latest attempt is {latest}"
+        )
     now = utc_now()
     document: dict[str, Any] = {
         "schema": STATE_SCHEMA,
@@ -300,9 +352,15 @@ def transition_state(
     details: str = "",
     commit: str | None = None,
     ci_environment: dict[str, str] | None = None,
+    expected_attempt: int | None = None,
 ) -> dict[str, Any]:
     """Apply one validated lifecycle transition and persist it atomically."""
-    with state_lock(Path(path)):
+    path = Path(path)
+    with (
+        _directory_lock(path.parent, exclusive=False),
+        stage_lock(path.parent, _stage_from_state_path(path)),
+        state_lock(path),
+    ):
         return _transition_state_unlocked(
             path,
             target,
@@ -312,6 +370,7 @@ def transition_state(
             details=details,
             commit=commit,
             ci_environment=ci_environment,
+            expected_attempt=expected_attempt,
         )
 
 
@@ -325,8 +384,10 @@ def _transition_state_unlocked(
     details: str = "",
     commit: str | None = None,
     ci_environment: dict[str, str] | None = None,
+    expected_attempt: int | None = None,
 ) -> dict[str, Any]:
     document = load_state(path)
+    _assert_current_attempt(path, document, expected_attempt=expected_attempt)
     target = target.strip().upper()
     if target not in STAGE_STATES:
         raise StageStateError(f"unknown target state: {target!r}")
@@ -366,8 +427,54 @@ def _transition_state_unlocked(
         document["ci_environment"] = ci_environment
         document["run_id"] = ci_environment.get("GITHUB_RUN_ID", "")
         document["run_attempt"] = ci_environment.get("GITHUB_RUN_ATTEMPT", "0")
+    if target == PASS:
+        # Bind the PASS verdict to the bytes of the evidence that justified it.
+        # Legacy states without this field are still checked for existence.
+        digests: dict[str, str] = {}
+        for item in document["evidence_files"]:
+            digest = _evidence_digest(_evidence_path(Path(path).parent, str(item)))
+            if digest is not None:
+                digests[str(item)] = digest
+        document["evidence_digests"] = digests
     _atomic_write_json(Path(path), document)
     return document
+
+
+def _max_attempt_on_disk(directory: Path, stage: str) -> int:
+    """Highest attempt number recorded on disk for a stage, valid or not."""
+    attempts: list[int] = []
+    for path in state_files(directory):
+        match = STATE_FILENAME_RE.fullmatch(path.name)
+        if match is None or match.group(1) != stage:
+            continue
+        try:
+            attempts.append(int(match.group(2)))
+        except ValueError:
+            continue
+    return max(attempts, default=0)
+
+
+def _assert_current_attempt(
+    path: Path, document: dict[str, Any], *, expected_attempt: int | None = None
+) -> None:
+    """Reject writes to an attempt that has been superseded while awaiting a lock."""
+    stage = str(document.get("stage", ""))
+    try:
+        attempt = int(document["stage_attempt"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise StageStateError(f"invalid stage attempt in {path}") from exc
+    match = STATE_FILENAME_RE.fullmatch(Path(path).name)
+    if match is not None and (match.group(1) != stage or int(match.group(2)) != attempt):
+        raise StageStateError(f"state {path} does not match stage/attempt in its document")
+    if expected_attempt is not None and attempt != expected_attempt:
+        raise StageStateError(
+            f"expected attempt {expected_attempt} but {path} is attempt {attempt}"
+        )
+    latest = _max_attempt_on_disk(Path(path).parent, stage)
+    if attempt < latest:
+        raise StageStateError(
+            f"stale attempt {attempt} for stage {stage}; latest attempt is {latest}, refused"
+        )
 
 
 def latest_state(directory: Path, stage: str) -> tuple[Path, dict[str, Any]] | None:
@@ -483,6 +590,119 @@ def stage_retry(
     )
 
 
+def _evidence_path(root: Path, item: str) -> Path:
+    """Resolve a declared evidence file relative to the state directory or cwd."""
+    candidate = Path(item)
+    if candidate.is_absolute():
+        return candidate
+    for base in (root, root.parent, Path.cwd()):
+        resolved = base / candidate
+        if resolved.is_file():
+            return resolved
+    return root / candidate
+
+
+def _evidence_digest(path: Path) -> str | None:
+    """SHA-256 of the evidence bytes, or None when the file is unreadable."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def verify_state_evidence(root: Path, path: Path, document: dict[str, Any]) -> list[str]:
+    """Return problems that make a persisted PASS verdict dishonest.
+
+    A PASS state must reference at least one existing evidence file, and every
+    digest recorded when that PASS was written must still match.  Missing or
+    modified evidence turns the PASS into an integrity problem, never a silent
+    success.
+    """
+    if str(document["status"]) != PASS:
+        return []
+    stage = str(document.get("stage", "<unknown>"))
+    attempt = document.get("stage_attempt", "?")
+    files = [str(item) for item in document.get("evidence_files", [])]
+    if not files:
+        return [f"{stage} attempt {attempt} PASS has no evidence files"]
+    problems: list[str] = []
+    digests = document.get("evidence_digests", {})
+    if not isinstance(digests, dict):
+        digests = {}
+    existing = 0
+    for item in files:
+        resolved = _evidence_path(Path(root), item)
+        if not resolved.is_file():
+            problems.append(f"{stage} attempt {attempt} PASS evidence missing: {item}")
+            continue
+        existing += 1
+        expected = digests.get(item)
+        if expected is not None and _evidence_digest(resolved) != expected:
+            problems.append(f"{stage} attempt {attempt} PASS evidence tampered: {item}")
+    if not existing:
+        problems.append(f"{stage} attempt {attempt} PASS has no existing evidence files")
+    return problems
+
+
+def _recovery_report(root: Path) -> tuple[list[str], dict[str, int]]:
+    """Read durable recovery findings so downstream summaries cannot forget them."""
+    path = Path(root) / RECOVERY_REPORT_NAME
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], {}
+    if not isinstance(document, dict):
+        return [], {}
+    problems = [str(item) for item in document.get("problems", []) if isinstance(item, str)]
+    quarantined: dict[str, int] = {}
+    for item in document.get("quarantined_states", []):
+        match = STATE_FILENAME_RE.fullmatch(Path(str(item)).name)
+        if match is None:
+            continue
+        try:
+            attempt = int(match.group(2))
+        except ValueError:
+            continue
+        stage = match.group(1)
+        quarantined[stage] = max(quarantined.get(stage, 0), attempt)
+    return problems, quarantined
+
+
+def verify_evidence(directory: Path, stage: str | None = None) -> dict[str, Any]:
+    """Audit PASS states against the evidence files they claim to rely on."""
+    root = Path(directory)
+    problems, _ = _recovery_report(root)
+    verified: list[str] = []
+    checked = 0
+    for path in state_files(root):
+        try:
+            document = load_state(path)
+        except StageStateError as exc:
+            problems.append(str(exc))
+            continue
+        name = str(document["stage"])
+        if stage is not None and name != stage:
+            continue
+        checked += 1
+        attempt = document["stage_attempt"]
+        status = str(document["status"])
+        if status in {PENDING, RUNNING}:
+            problems.append(f"{name} attempt {attempt} is unfinished ({status})")
+            continue
+        found = verify_state_evidence(root, path, document)
+        if found:
+            problems.extend(found)
+        else:
+            verified.append(f"{name} attempt {attempt} ({status})")
+    return {
+        "directory": root.as_posix(),
+        "checked_states": checked,
+        "verified_states": verified,
+        "problems": problems,
+        "overall": FAIL if problems else (PASS if checked else NOT_VERIFIED),
+    }
+
+
 def state_integrity(directory: Path) -> list[str]:
     """Audit persisted state files; returns human-readable problems."""
     problems: list[str] = []
@@ -502,6 +722,7 @@ def state_integrity(directory: Path) -> list[str]:
             )
         if status in {SKIP, BLOCKED} and not str(document.get("error_summary", "")).strip():
             problems.append(f"{stage} attempt {document['stage_attempt']} has no reason")
+        problems.extend(verify_state_evidence(directory, path, document))
         by_stage.setdefault(stage, []).append(document)
     for stage, documents in by_stage.items():
         ordered = sorted(documents, key=lambda doc: int(doc["stage_attempt"]))
@@ -517,6 +738,8 @@ def state_integrity(directory: Path) -> list[str]:
                 problems.append(
                     f"{stage}: attempt {current['stage_attempt']} has no retry_of evidence"
                 )
+    recovery_problems, _ = _recovery_report(directory)
+    problems.extend(recovery_problems)
     return problems
 
 
@@ -527,25 +750,56 @@ def recover_state_directory(directory: Path) -> dict[str, Any]:
     """Recover from interrupted writers without inventing stage successes.
 
     Orphaned temporary files are removed (they were never valid evidence).
-    Corrupt state files are quarantined, never silently repaired.  Any stage
-    left in PENDING/RUNNING remains an integrity problem.
+    Corrupt or truncated state files are quarantined with a unique suffix,
+    never silently repaired.  Stages left PENDING/RUNNING or with PASS states
+    that lack intact evidence remain explicit integrity problems.  Recovery
+    never rewrites an unfinished attempt into PASS.
     """
     root = Path(directory)
     removed: list[str] = []
     quarantined: list[str] = []
-    if root.is_dir():
-        for path in sorted(root.glob(".*.tmp")):
-            if TEMP_FILE_RE.fullmatch(path.name):
-                path.unlink()
-                removed.append(path.as_posix())
-        for path in state_files(root):
-            try:
-                load_state(path)
-            except StageStateError:
-                target = path.with_name(path.name + f".corrupt-{utc_now().replace(':', '')}")
-                path.rename(target)
-                quarantined.append(target.as_posix())
-    problems = state_integrity(root)
+    quarantined_originals: list[str] = []
+    quarantine_problems: list[str] = []
+    with _directory_lock(root, exclusive=True):
+        with contextlib.suppress(OSError):
+            (root / RECOVERY_REPORT_NAME).unlink()
+        if root.is_dir():
+            for path in sorted(root.glob(".*.tmp")):
+                if TEMP_FILE_RE.fullmatch(path.name):
+                    try:
+                        path.unlink()
+                    except OSError as exc:
+                        # A leftover temp file is still evidence of an
+                        # interrupted writer, even when cleanup fails.
+                        removed.append(f"could not remove {path}: {exc}")
+                    else:
+                        removed.append(path.as_posix())
+            for path in state_files(root):
+                try:
+                    load_state(path)
+                except StageStateError as exc:
+                    target = path.with_name(
+                        path.name + f".corrupt-{utc_now().replace(':', '')}-{uuid.uuid4().hex}"
+                    )
+                    try:
+                        path.rename(target)
+                    except OSError as rename_exc:
+                        quarantined.append(f"could not quarantine {path}: {rename_exc}")
+                    else:
+                        quarantined.append(target.as_posix())
+                        quarantined_originals.append(path.as_posix())
+                    quarantine_problems.append(f"corrupt state quarantined: {path} ({exc})")
+        problems = quarantine_problems + state_integrity(root)
+        if root.is_dir():
+            _atomic_write_json(
+                root / RECOVERY_REPORT_NAME,
+                {
+                    "schema": "lxos-ci-recovery-1",
+                    "updated_at_utc": utc_now(),
+                    "quarantined_states": quarantined_originals,
+                    "problems": problems,
+                },
+            )
     return {
         "directory": root.as_posix(),
         "removed_temporary_files": removed,
@@ -571,47 +825,50 @@ def inject_failure(
     if not reason.strip():
         raise StageStateError("failure injection requires a reason")
     root = Path(directory)
-    current = latest_state(root, stage)
-    if current and str(current[1]["status"]) in TERMINAL_STATUSES:
-        raise StageStateError(f"cannot inject into terminal stage {stage}")
-    if kind == "interrupted-write":
-        document = stage_start(
-            root, stage, commit=commit, build_id=build_id, ci_environment=ci_environment
+    with _directory_lock(root, exclusive=False):
+        current = latest_state(root, stage)
+        if current and str(current[1]["status"]) in TERMINAL_STATUSES:
+            raise StageStateError(f"cannot inject into terminal stage {stage}")
+        if kind == "interrupted-write":
+            document = stage_start(
+                root, stage, commit=commit, build_id=build_id, ci_environment=ci_environment
+            )
+            path = state_file(root, stage, int(document["stage_attempt"]))
+            temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            temporary.write_text(
+                '{"schema": "lxos-ci-stage-state-1", "stage": "' + stage + '", "status": "RUNNING"',
+                encoding="utf-8",
+            )
+            outcome = "RUNNING_WITH_ORPHANED_TEMP_FILE"
+        else:
+            target = {"fail": FAIL, "timeout": TIMEOUT, "block": BLOCKED}[kind]
+            stage_start(
+                root, stage, commit=commit, build_id=build_id, ci_environment=ci_environment
+            )
+            document = stage_finish(
+                root,
+                stage,
+                target,
+                method="injected failure (resilience test only)",
+                error_summary=reason,
+                commit=commit or None,
+                ci_environment=ci_environment,
+            )
+            outcome = str(document["status"])
+        root.mkdir(parents=True, exist_ok=True)
+        audit = root / f"injection-{stage}-{utc_now().replace(':', '')}-{uuid.uuid4().hex}.json"
+        _atomic_write_json(
+            audit,
+            {
+                "stage": stage,
+                "kind": kind,
+                "reason": reason,
+                "outcome": outcome,
+                "injected_at_utc": utc_now(),
+                "note": "test-only event; never a PASS signal",
+            },
         )
-        path = state_file(root, stage, int(document["stage_attempt"]))
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-        temporary.write_text(
-            '{"schema": "lxos-ci-stage-state-1", "stage": "' + stage + '", "status": "RUNNING"',
-            encoding="utf-8",
-        )
-        outcome = "RUNNING_WITH_ORPHANED_TEMP_FILE"
-    else:
-        target = {"fail": FAIL, "timeout": TIMEOUT, "block": BLOCKED}[kind]
-        stage_start(root, stage, commit=commit, build_id=build_id, ci_environment=ci_environment)
-        document = stage_finish(
-            root,
-            stage,
-            target,
-            method="injected failure (resilience test only)",
-            error_summary=reason,
-            commit=commit or None,
-            ci_environment=ci_environment,
-        )
-        outcome = str(document["status"])
-    root.mkdir(parents=True, exist_ok=True)
-    audit = root / f"injection-{stage}-{utc_now().replace(':', '')}.json"
-    _atomic_write_json(
-        audit,
-        {
-            "stage": stage,
-            "kind": kind,
-            "reason": reason,
-            "outcome": outcome,
-            "injected_at_utc": utc_now(),
-            "note": "test-only event; never a PASS signal",
-        },
-    )
-    return {"stage": stage, "kind": kind, "outcome": outcome, "audit": audit.as_posix()}
+        return {"stage": stage, "kind": kind, "outcome": outcome, "audit": audit.as_posix()}
 
 
 def write_stage(
@@ -731,25 +988,48 @@ def load_stages(search_dir: Path) -> dict[str, dict[str, Any]]:
             if not Path(str(path)).exists():
                 invalid.append(f"missing evidence file: {path}")
     # Persisted lifecycle states are also stage evidence. Only terminal states
-    # count; PENDING/RUNNING and illegal transition histories are integrity
-    # problems rather than PASS evidence.
+    # with intact evidence count; unfinished attempts, corrupt states and PASS
+    # states whose evidence is missing/tampered are explicit non-successes.
     state_attempts: dict[str, int] = {}
+    state_documents: dict[str, dict[str, Any]] = {}
+    unusable: dict[str, tuple[int, str]] = {}
+
+    def mark_unusable(stage: str, attempt: int, status: str) -> None:
+        previous = unusable.get(stage)
+        if (
+            previous is None
+            or attempt > previous[0]
+            or (attempt == previous[0] and status == FAIL and previous[1] != FAIL)
+        ):
+            unusable[stage] = (attempt, status)
+
+    _, quarantined_attempts = _recovery_report(search_dir)
+    for stage, attempt in quarantined_attempts.items():
+        mark_unusable(stage, attempt, NOT_VERIFIED)
+
     for path in state_files(search_dir):
         try:
             state = load_state(path)
         except StageStateError as exc:
             invalid.append(str(exc))
+            match = STATE_FILENAME_RE.fullmatch(path.name)
+            if match is not None:
+                mark_unusable(match.group(1), int(match.group(2)), NOT_VERIFIED)
             continue
         stage = str(state.get("stage", ""))
         status = str(state["status"])
+        attempt = int(state["stage_attempt"])
         if status in {PENDING, RUNNING}:
             invalid.append(f"{stage}: state file never reached a terminal status")
+            mark_unusable(stage, attempt, NOT_VERIFIED)
             continue
-        attempt = int(state["stage_attempt"])
+        if verify_state_evidence(search_dir, path, state):
+            mark_unusable(stage, attempt, FAIL)
+            continue
         if attempt <= state_attempts.get(stage, 0):
             continue
         state_attempts[stage] = attempt
-        stages[stage] = {
+        state_documents[stage] = {
             "stage": stage,
             "status": status,
             "evidence_method": str(state.get("evidence_method", "lifecycle state machine")),
@@ -758,10 +1038,34 @@ def load_stages(search_dir: Path) -> dict[str, dict[str, Any]]:
             "error_summary": str(state.get("error_summary", "")),
             "git_commit": str(state.get("commit_sha", "")),
             "ci_environment": dict(state.get("ci_environment", {})),
-            "stage_attempt": int(state["stage_attempt"]),
+            "stage_attempt": attempt,
             "lifecycle_state": status,
             "evidence_file": str(path),
         }
+    for stage, document in state_documents.items():
+        stages[stage] = document
+    for stage, (attempt, downgrade) in unusable.items():
+        current = stages.get(stage)
+        if current is None:
+            stages[stage] = {
+                "stage": stage,
+                "status": downgrade,
+                "evidence_method": "unusable stage attempt; never a success",
+                "evidence": [],
+                "evidence_files": [],
+                "error_summary": f"attempt {attempt} has no usable evidence",
+                "evidence_file": "",
+                "stage_attempt": attempt,
+                "lifecycle_state": downgrade,
+            }
+            continue
+        if attempt < int(current.get("stage_attempt", 0)):
+            continue
+        original = str(current["status"])
+        current["status"] = downgrade
+        summary = str(current.get("error_summary", ""))
+        reason = f"{original} at attempt {attempt} is not verified"
+        current["error_summary"] = f"{summary}; {reason}" if summary else reason
     invalid.extend(state_integrity(search_dir))
     problems = check_lifecycle([document for document in stages.values()])
     invalid.extend(problems)
@@ -944,6 +1248,11 @@ def main(argv: list[str] | None = None) -> int:
         "--kind", required=True, choices=("fail", "timeout", "block", "interrupted-write")
     )
     inject_parser.add_argument("--reason", required=True)
+    verify_parser = subparsers.add_parser(
+        "verify-evidence", help="verify PASS states against their evidence files"
+    )
+    verify_parser.add_argument("--dir", type=Path, required=True)
+    verify_parser.add_argument("--stage", help="only verify this stage")
 
     summary_parser = subparsers.add_parser("summary", help="summarise all stage evidence")
     summary_parser.add_argument("--search-dir", type=Path, required=True)
@@ -1010,6 +1319,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(report, indent=2, sort_keys=True))
             return 0
+        if args.command == "verify-evidence":
+            report = verify_evidence(args.dir, stage=args.stage)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0 if report["overall"] == PASS else 1
         if args.command == "state-report":
             problems = state_integrity(args.dir)
             print(

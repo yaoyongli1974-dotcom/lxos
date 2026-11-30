@@ -13,6 +13,7 @@ Status semantics:
   SKIP          intentionally skipped under an explicit condition
   WARN          risk observed, but success/failure cannot be decided
   NOT_VERIFIED  no reliable evidence was collected (never a success)
+  INVALID_EVIDENCE  evidence is corrupt, tampered or bound to another identity
 
 Only PASS is a success. Every other status is reported honestly and makes the
 overall result non-PASS.
@@ -37,8 +38,11 @@ TIMEOUT = "TIMEOUT"
 SKIP = "SKIP"
 WARN = "WARN"
 NOT_VERIFIED = "NOT_VERIFIED"
+INVALID_EVIDENCE = "INVALID_EVIDENCE"
 
-VALID_STATUSES = frozenset({PASS, FAIL, BLOCKED, TIMEOUT, SKIP, WARN, NOT_VERIFIED})
+VALID_STATUSES = frozenset(
+    {PASS, FAIL, BLOCKED, TIMEOUT, SKIP, WARN, NOT_VERIFIED, INVALID_EVIDENCE}
+)
 # Backward-compatible spellings from older scripts; normalised on input.
 STATUS_ALIASES = {"NOT_TESTED": NOT_VERIFIED, "PARTIAL": NOT_VERIFIED}
 
@@ -120,7 +124,7 @@ def evaluate(records: Iterable[Record], required: Iterable[str] = ()) -> str:
     items = tuple(records)
     if not items:
         return NOT_VERIFIED
-    for candidate in (FAIL, TIMEOUT, BLOCKED):
+    for candidate in (FAIL, INVALID_EVIDENCE, TIMEOUT, BLOCKED):
         if any(item.status == candidate for item in items):
             return candidate
     required_names = tuple(required)
@@ -141,6 +145,7 @@ def exit_code(status: str) -> int:
         FAIL: 1,
         BLOCKED: 2,
         TIMEOUT: 3,
+        INVALID_EVIDENCE: 2,
         NOT_VERIFIED: 1,
         SKIP: 1,
         WARN: 1,

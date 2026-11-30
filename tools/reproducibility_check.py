@@ -88,6 +88,10 @@ KEY_VALIDATION_CHECKS = frozenset(
         "key_files_categories",
     }
 )
+# Runner/host differences are reported by compare_evidence but the aggregate
+# independence status (SAME_HOST / INDEPENDENCE_*) is the blocking decision.
+EXECUTION_DIFFERENCE_INFO = frozenset({"independent_runners", "independent_hosts"})
+
 FUNCTIONAL_CHECKS = frozenset(
     {
         "package_set_and_versions",
@@ -513,6 +517,7 @@ def compare_builds(
     execution_b: dict[str, Any] | None = None,
     log_a: Path | None = None,
     log_b: Path | None = None,
+    attestation_key: bytes | None = None,
 ) -> tuple[str, list[Record]]:
     """Compute a strict reproducibility verdict from two real builds."""
     records: list[Record] = []
@@ -531,8 +536,21 @@ def compare_builds(
             f"A={iso_a} B={iso_b} same_inode={same_file}",
         )
     )
+    for name, left, right in (
+        ("two_independent_logs", log_a, log_b),
+        ("two_independent_manifests", manifest_path_a, manifest_path_b),
+    ):
+        if left is not None and right is not None:
+            reused = Path(left).resolve() == Path(right).resolve()
+            records.append(
+                Record(name, FAIL if reused else PASS, f"A={left} B={right} same_path={reused}")
+            )
 
     if execution_a is not None and execution_b is not None:
+        # Both executions must match the shared source commit.  Build IDs are
+        # intentionally different for two builds, so they are checked by the
+        # separate_build_ids record instead of an expected-build-id filter.
+        expected_commit = str(info_a.get("commit_sha", "")) or None
         independence, exec_records = bee.compare_evidence(
             execution_a,
             execution_b,
@@ -542,6 +560,8 @@ def compare_builds(
             iso_b=iso_b,
             manifest_a=manifest_path_a,
             manifest_b=manifest_path_b,
+            expected_commit=expected_commit,
+            attestation_key=attestation_key,
         )
         records.extend(exec_records)
         status = (
@@ -624,6 +644,7 @@ def compare_builds(
         rec
         for rec in records
         if rec.name not in FUNCTIONAL_CHECKS
+        and rec.name not in EXECUTION_DIFFERENCE_INFO
         and rec.name != "byte_identity"
         and not rec.name.endswith("execution_signature")
     ]
@@ -688,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--execution-b", type=Path, default=None)
     parser.add_argument("--log-a", type=Path, default=None)
     parser.add_argument("--log-b", type=Path, default=None)
+    parser.add_argument("--attestation-key", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
     try:
@@ -710,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
             execution_b=exec_b,
             log_a=args.log_a,
             log_b=args.log_b,
+            attestation_key=bee.load_attestation_key(args.attestation_key),
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

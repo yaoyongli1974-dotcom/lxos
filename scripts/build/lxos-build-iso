@@ -106,6 +106,8 @@ FROZEN_AT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fr
 touch "${OUTPUT_DIR}/.build-start-marker"
 log "Frozen identity: ${IDENTITY_FILE}"
 log "Frozen commit: ${FROZEN_COMMIT} (build type: ${BUILD_TYPE}, frozen at ${FROZEN_AT})"
+INPUT_MANIFEST_HASH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("input_manifest_sha256","UNAVAILABLE"))' "$IDENTITY_FILE")"
+log "Frozen complete input manifest: ${INPUT_MANIFEST_HASH}"
 if [[ "$BUILD_TYPE" != "trusted" ]]; then
     log "WARNING: experimental build; artifacts are NOT releasable"
 fi

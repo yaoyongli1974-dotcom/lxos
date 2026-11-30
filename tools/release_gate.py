@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Unified, fail-closed release gate (LXOS-007 P0).
+"""Unified release gate with cross-evidence identity consistency (LXOS-008 TASK-03).
 
-The gate consumes *existing evidence documents* and never repairs, upgrades or
-fabricates a result.  A missing/unreadable report is NOT VERIFIED; a report
-that explicitly fails is BLOCKED.  Only a complete, trusted, cloud-backed,
-independently reproduced evidence chain yields RELEASE_READY.
+The gate consumes existing evidence documents and never repairs, upgrades or
+fabricates a result.  Every report is indexed by the build identity fields it
+declares; a missing key field stays NOT VERIFIED, a conflicting field blocks
+release, and a report whose declared hash does not reproduce blocks release.
 """
 
 from __future__ import annotations
@@ -23,8 +23,73 @@ RELEASE_NOT_VERIFIED = "RELEASE_NOT_VERIFIED"
 PASS = "PASS"
 FAIL = "FAIL"
 NOT_VERIFIED = "NOT VERIFIED"
+TIMEOUT = "TIMEOUT"
+BLOCKED = "BLOCKED"
+INVALID_EVIDENCE = "INVALID_EVIDENCE"
 INDEPENDENCE_VERIFIED = "INDEPENDENCE_VERIFIED"
 REPRO_VERDICTS = {"BYTE_REPRODUCIBLE", "FUNCTIONALLY_REPRODUCIBLE"}
+
+# Canonical identity field -> accepted source document keys (case-insensitive).
+FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "commit": ("source_commit", "commit_sha", "git_commit", "commit"),
+    "build_id": ("build_id",),
+    "source_tree_hash": ("source_tree_hash",),
+    "build_config_hash": ("build_config_hash",),
+    "iso_sha256": ("iso_sha256",),
+    "manifest_sha256": ("manifest_sha256",),
+    "identity_sha256": ("identity_sha256",),
+    "ci_run_id": ("ci_run_id", "github_run_id", "run_id"),
+    "ci_run_attempt": ("ci_run_attempt", "github_run_attempt", "run_attempt"),
+    "workflow": ("ci_workflow", "workflow_identity", "workflow", "github_workflow"),
+}
+KEY_FIELDS = tuple(FIELD_ALIASES)
+CLASSIC_LINK_FIELDS = ("commit", "build_id", "iso_sha256")
+FULL_FIELDS = KEY_FIELDS
+PRIORITY = (
+    "identity",
+    "build_info",
+    "binding",
+    "ci_metadata",
+    "repro",
+    "manifest",
+    "ci_summary",
+    "runtime",
+    "chinese",
+    "state_report",
+    "apt",
+    "execution",
+)
+REQUIRED_BY_LABEL: dict[str, tuple[str, ...]] = {
+    "identity": FULL_FIELDS,
+    "build_info": CLASSIC_LINK_FIELDS
+    + ("manifest_sha256", "source_tree_hash", "build_config_hash"),
+    "binding": FULL_FIELDS,
+    "ci_metadata": CLASSIC_LINK_FIELDS + ("ci_run_id", "ci_run_attempt", "workflow"),
+    "ci_summary": CLASSIC_LINK_FIELDS + ("ci_run_id", "ci_run_attempt", "workflow"),
+    "state_report": CLASSIC_LINK_FIELDS,
+    "apt": CLASSIC_LINK_FIELDS + ("manifest_sha256",),
+    "runtime": CLASSIC_LINK_FIELDS,
+    "chinese": CLASSIC_LINK_FIELDS,
+    "repro": CLASSIC_LINK_FIELDS
+    + ("manifest_sha256", "source_tree_hash", "build_config_hash", "identity_sha256"),
+    "manifest": CLASSIC_LINK_FIELDS + ("manifest_sha256",),
+    "execution": CLASSIC_LINK_FIELDS + ("source_tree_hash", "build_config_hash"),
+}
+
+EVIDENCE_DEFAULTS = {
+    "identity": "build/iso/build-identity.json",
+    "binding": "build/iso/artifact-binding.json",
+    "ci_summary": "build/test/reports/ci-acceptance.json",
+    "state_report": "build/test/reports/ci-stage-state-report.json",
+    "apt": "build/iso/apt-provenance-verification.json",
+    "runtime": "build/iso/runtime-evidence/runtime-evidence.json",
+    "chinese": "build/iso/chinese-e2e/chinese-e2e.json",
+    "repro": "build/release/reproducibility.json",
+    "build_info": "build/iso/build-info.json",
+    "manifest": "build/iso/package-manifest.json",
+    "ci_metadata": "build/iso/ci-metadata.json",
+    "execution": "build/iso/execution-evidence.json",
+}
 
 
 @dataclass(frozen=True)
@@ -71,8 +136,56 @@ def _git_dirty(root: Path) -> str:
     return "dirty" if proc.stdout.strip() else "clean"
 
 
+def _normalize_status(raw: object) -> str:
+    """Map evidence statuses into one of three fail-closed gate statuses."""
+    value = str(raw).strip().upper().replace(" ", "_")
+    if value == PASS:
+        return PASS
+    if value in {FAIL, TIMEOUT, BLOCKED, INVALID_EVIDENCE, "NOT_REPRODUCIBLE"}:
+        return FAIL
+    return NOT_VERIFIED
+
+
+def _canonical_hash(document: dict[str, Any]) -> str:
+    payload = {k: v for k, v in document.items() if k not in {"report_sha256", "evidence_hash"}}
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+
+
+def _norm_key(key: object) -> str:
+    return str(key).strip().lower().replace("-", "_")
+
+
+def _extract_identity(document: dict[str, Any]) -> dict[str, list[str]]:
+    """Collect declared identity values, detecting intra-document conflicts."""
+    found: dict[str, set[str]] = {field: set() for field in KEY_FIELDS}
+    aliases = {alias: field for field, names in FIELD_ALIASES.items() for alias in names}
+
+    def walk(node: object, depth: int = 0) -> None:
+        if depth > 4 or not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            field = aliases.get(_norm_key(key))
+            if field is not None and isinstance(value, (str, int)):
+                text = str(value).strip()
+                if text:
+                    found[field].add(text)
+            if isinstance(value, dict):
+                walk(value, depth + 1)
+            elif isinstance(value, list):
+                for item in value[:50]:
+                    if isinstance(item, dict):
+                        walk(item, depth + 1)
+
+    walk(document)
+    return {field: sorted(values) for field, values in found.items() if values}
+
+
 def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any]:
-    """Combine evidence into one release decision."""
+    """Combine evidence into one fail-closed release decision."""
     root = Path(root)
     checks: list[GateCheck] = []
 
@@ -92,11 +205,11 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             )
         )
 
-    def verdict(doc: dict[str, Any], field: str = "overall") -> str:
-        return str(doc.get(field, "")).strip().upper().replace(" ", "_")
+    docs = {label: _load(paths.get(label)) for label in EVIDENCE_DEFAULTS}
+    identities = {label: _extract_identity(doc) for label, doc in docs.items() if doc}
 
-    # 1. Frozen build identity.
-    identity = _load(paths.get("identity"))
+    # 1. Frozen build identity: schema and trust must both be current.
+    identity = docs.get("identity") or {}
     if not identity:
         add("identity", "Frozen build identity", NOT_VERIFIED, "no readable build-identity.json")
     elif identity.get("build_type") != "trusted" or identity.get("source_dirty") is not False:
@@ -108,19 +221,30 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             "trusted/clean",
             f"{identity.get('build_type')}/{identity.get('source_dirty')}",
         )
-    else:
+    elif str(identity.get("schema_version", 0)).isdigit() and int(identity["schema_version"]) < 3:
         add(
             "identity",
             "Frozen build identity",
-            PASS,
-            "trusted identity from a clean tree",
-            "trusted/clean",
-            "trusted/clean",
+            NOT_VERIFIED,
+            "legacy identity schema predates complete input authentication",
+            "schema_version>=3",
+            str(identity.get("schema_version")),
         )
+    elif not identity.get("input_manifest_sha256"):
+        add(
+            "identity",
+            "Frozen build identity",
+            NOT_VERIFIED,
+            "complete build-input manifest hash is missing",
+            "input_manifest_sha256",
+            "absent",
+        )
+    else:
+        add("identity", "Frozen build identity", PASS, "trusted identity from a clean tree")
 
-    # 2. Strong artifact binding.
-    binding = _load(paths.get("binding"))
-    binding_status = verdict(binding)
+    # 2. Strong artifact binding (explicit FAIL stays BLOCKED).
+    binding = docs.get("binding") or {}
+    binding_status = _normalize_status(binding.get("overall"))
     if (
         binding_status == PASS
         and not binding.get("failed_checks")
@@ -134,7 +258,7 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             FAIL,
             "binding has failed checks",
             "PASS/no-failures",
-            binding_status or "no report",
+            str(binding.get("overall", "no report")),
         )
     else:
         add(
@@ -143,21 +267,18 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             NOT_VERIFIED,
             "binding report missing or contains unverified checks",
             "PASS/no-unverified",
-            binding_status or "no report",
+            str(binding.get("overall", "no report")),
         )
 
     # 3. Cloud CI acceptance and lifecycle integrity.
-    ci = _load(paths.get("ci_summary"))
-    ci_status = verdict(ci, "final_status")
-    cloud = (
-        bool(ci.get("ci_environment", {}).get("GITHUB_RUN_ID"))
-        if isinstance(ci.get("ci_environment"), dict)
-        else False
-    )
+    ci = docs.get("ci_summary") or {}
+    ci_status = _normalize_status(ci.get("final_status"))
+    ci_env = ci.get("ci_environment")
+    cloud = bool(isinstance(ci_env, dict) and ci_env.get("GITHUB_RUN_ID"))
     if ci_status == PASS and cloud:
         add("ci", "Cloud CI acceptance", PASS, "cloud run with explicit PASS stage evidence")
     elif ci_status == FAIL:
-        add("ci", "Cloud CI acceptance", FAIL, "CI summary reports FAIL")
+        add("ci", "Cloud CI acceptance", FAIL, "CI summary reports FAIL/TIMEOUT/BLOCKED")
     else:
         add(
             "ci",
@@ -165,10 +286,10 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             NOT_VERIFIED,
             "no real GitHub run id or no explicit PASS summary",
             "cloud PASS",
-            ci_status or "no report",
+            str(ci.get("final_status", "no report")),
         )
-    states = _load(paths.get("state_report"))
-    state_status = verdict(states)
+    states = docs.get("state_report") or {}
+    state_status = _normalize_status(states.get("overall"))
     if state_status == PASS and not states.get("problems"):
         add("lifecycle", "CI lifecycle state integrity", PASS, "all state files terminal and valid")
     elif state_status == FAIL or states.get("problems"):
@@ -177,8 +298,8 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
         add("lifecycle", "CI lifecycle state integrity", NOT_VERIFIED, "no state report")
 
     # 4. Supply-chain and runtime evidence.
-    apt = _load(paths.get("apt"))
-    apt_status = verdict(apt)
+    apt = docs.get("apt") or {}
+    apt_status = _normalize_status(apt.get("overall"))
     if apt_status == PASS:
         add("apt", "APT provenance integrity", PASS, "no false S3/S4 claims")
     elif apt_status == FAIL:
@@ -186,23 +307,35 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
     else:
         add("apt", "APT provenance integrity", NOT_VERIFIED, "no provenance audit report")
 
-    runtime = _load(paths.get("runtime"))
-    runtime_status = verdict(runtime)
+    runtime = docs.get("runtime") or {}
+    runtime_status = _normalize_status(runtime.get("overall"))
     if runtime_status == PASS:
         add("runtime", "Runtime network/desktop evidence", PASS, "all required runtime checks PASS")
     elif runtime_status == FAIL:
-        add("runtime", "Runtime network/desktop evidence", FAIL, "runtime checks failed")
+        add(
+            "runtime",
+            "Runtime network/desktop evidence",
+            FAIL,
+            "runtime reports FAIL/TIMEOUT/BLOCKED/INVALID_EVIDENCE",
+        )
     else:
         add("runtime", "Runtime network/desktop evidence", NOT_VERIFIED, "no runtime report")
 
-    chinese = _load(paths.get("chinese"))
-    chinese_status = verdict(chinese)
+    chinese = docs.get("chinese") or {}
+    chinese_status = _normalize_status(chinese.get("overall"))
     if chinese_status == PASS:
         add(
             "chinese",
             "Chinese IME E2E evidence",
             PASS,
             "candidate selection and text commit observed",
+        )
+    elif chinese_status == FAIL:
+        add(
+            "chinese",
+            "Chinese IME E2E evidence",
+            FAIL,
+            "Chinese IME stage reports FAIL/TIMEOUT/BLOCKED/INVALID_EVIDENCE",
         )
     else:
         add(
@@ -211,12 +344,12 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             NOT_VERIFIED,
             "Chinese IME evidence is incomplete; OCR/selection not proven",
             "PASS",
-            chinese_status or "no report",
+            str(chinese.get("overall", "no report")),
         )
 
     # 5. Reproducibility and independent execution boundary.
-    repro = _load(paths.get("repro"))
-    repro_verdict = verdict(repro, "verdict")
+    repro = docs.get("repro") or {}
+    repro_verdict = str(repro.get("verdict", "")).strip().upper()
     if repro_verdict in REPRO_VERDICTS:
         add(
             "repro",
@@ -247,7 +380,7 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             "independence",
             "Independent build boundary",
             PASS,
-            "distinct CI run/attempt/runner and unique nonces",
+            "distinct CI run/attempt/runner and trusted attestation",
         )
     elif independence == "INDEPENDENCE_FAILED":
         add(
@@ -261,12 +394,111 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             "independence",
             "Independent build boundary",
             NOT_VERIFIED,
-            "independence not proven (same host or no evidence)",
+            "independence not proven (same host or no trusted attestation)",
             INDEPENDENCE_VERIFIED,
             independence or "absent",
         )
 
-    # 6. Repository must be committed and clean when the gate is evaluated.
+    # 6. Cross-evidence identity consistency.  The frozen identity is the
+    # preferred anchor for each field; missing fields stay NOT VERIFIED.
+    anchor: dict[str, str] = {}
+    for field in KEY_FIELDS:
+        for label in PRIORITY:
+            anchor_values = identities.get(label, {}).get(field, [])
+            if anchor_values:
+                anchor[field] = anchor_values[0]
+                break
+        if field not in anchor:
+            add(
+                f"identity_fields.{field}",
+                f"Identity anchor: {field}",
+                NOT_VERIFIED,
+                "no evidence document declares this required identity field",
+                "one consistent value",
+                "absent",
+            )
+        else:
+            source_label = next(
+                label
+                for label in PRIORITY
+                if anchor[field] in identities.get(label, {}).get(field, [])
+            )
+            add(
+                f"identity_fields.{field}",
+                f"Identity anchor: {field}",
+                PASS,
+                f"anchor taken from {source_label}",
+                "one consistent value",
+                anchor[field],
+            )
+
+    for label in PRIORITY:
+        if label not in identities:
+            continue
+        declared_map = identities[label]
+        required = REQUIRED_BY_LABEL[label]
+        missing = [field for field in required if field not in declared_map]
+        if missing:
+            add(
+                f"evidence_identity.{label}.missing",
+                f"Identity coverage: {label}",
+                NOT_VERIFIED,
+                "required identity fields are absent; legacy report cannot be upgraded",
+                ",".join(required),
+                ",".join(missing) or "none",
+            )
+        for field, declared in declared_map.items():
+            if len(declared) > 1:
+                add(
+                    f"evidence_identity.{label}.{field}",
+                    f"Identity consistency: {label}.{field}",
+                    FAIL,
+                    "one evidence document declares conflicting values",
+                    "one value",
+                    ",".join(declared),
+                )
+            elif field in anchor and declared[0] != anchor[field]:
+                add(
+                    f"evidence_identity.{label}.{field}",
+                    f"Identity consistency: {label}.{field}",
+                    FAIL,
+                    "evidence identity disagrees with the frozen build identity",
+                    anchor[field],
+                    declared[0],
+                )
+
+    # 7. Evidence hash integrity: a declared report hash must reproduce.
+    for label, doc in docs.items():
+        if not doc:
+            continue
+        declared_hash = doc.get("report_sha256", doc.get("evidence_hash"))
+        if not isinstance(declared_hash, str) or not declared_hash:
+            add(
+                f"evidence_hash.{label}",
+                f"Evidence hash: {label}",
+                NOT_VERIFIED,
+                "no declared report hash; report authenticity not proven",
+                "reproducible report_sha256",
+                "absent",
+            )
+        elif declared_hash != _canonical_hash(doc):
+            add(
+                f"evidence_hash.{label}",
+                f"Evidence hash: {label}",
+                FAIL,
+                "declared report hash does not reproduce",
+                _canonical_hash(doc),
+                declared_hash,
+            )
+        else:
+            add(
+                f"evidence_hash.{label}",
+                f"Evidence hash: {label}",
+                PASS,
+                "declared report hash reproduces from report content",
+            )
+
+    # 8. Repository must be committed and clean when the gate is evaluated.
     dirty = _git_dirty(root)
     if dirty == "clean":
         add("worktree", "Committed working tree", PASS, "no uncommitted source changes")
@@ -288,64 +520,35 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
         overall = RELEASE_READY
 
     document: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "purpose": "unified release decision from existing evidence; never fabricates PASS",
+        "identity_anchor": anchor,
         "checks": [check.as_dict() for check in checks],
         "blocked_checks": [c.check_id for c in checks if c.status == FAIL],
         "unverified_checks": [c.check_id for c in checks if c.status == NOT_VERIFIED],
         "overall": overall,
     }
-    document["report_sha256"] = hashlib.sha256(
-        json.dumps(
-            {k: v for k, v in document.items() if k != "report_sha256"},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
+    document["report_sha256"] = _canonical_hash(document)
     return document
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
-    for key, default in (
-        ("identity", "build/iso/build-identity.json"),
-        ("binding", "build/iso/artifact-binding.json"),
-        ("ci-summary", "build/test/reports/ci-acceptance.json"),
-        ("state-report", "build/test/reports/ci-stage-state-report.json"),
-        ("apt", "build/iso/apt-provenance-verification.json"),
-        ("runtime", "build/iso/runtime-evidence/runtime-evidence.json"),
-        ("chinese", "build/iso/chinese-e2e/chinese-e2e.json"),
-        ("repro", "build/release/reproducibility.json"),
-    ):
-        parser.add_argument(f"--{key}", type=Path, default=None, help=default)
+    for key, help_text in EVIDENCE_DEFAULTS.items():
+        parser.add_argument(
+            f"--{key.replace('_', '-')}",
+            type=Path,
+            default=None,
+            help=f"default: {help_text}",
+        )
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
     root = args.root.resolve()
-    keys = (
-        "identity",
-        "binding",
-        "ci_summary",
-        "state_report",
-        "apt",
-        "runtime",
-        "chinese",
-        "repro",
-    )
-    paths: dict[str, Path | None] = {key: getattr(args, key.replace("-", "_")) for key in keys}
-    defaults = {
-        "identity": "build/iso/build-identity.json",
-        "binding": "build/iso/artifact-binding.json",
-        "ci_summary": "build/test/reports/ci-acceptance.json",
-        "state_report": "build/test/reports/ci-stage-state-report.json",
-        "apt": "build/iso/apt-provenance-verification.json",
-        "runtime": "build/iso/runtime-evidence/runtime-evidence.json",
-        "chinese": "build/iso/chinese-e2e/chinese-e2e.json",
-        "repro": "build/release/reproducibility.json",
-    }
+    paths: dict[str, Path | None] = {key: getattr(args, key) for key in EVIDENCE_DEFAULTS}
     for key, path in paths.items():
-        if path is None and (root / defaults[key]).is_file():
-            paths[key] = root / defaults[key]
+        if path is None and (root / EVIDENCE_DEFAULTS[key]).is_file():
+            paths[key] = root / EVIDENCE_DEFAULTS[key]
     report = evaluate_gate(root, paths=paths)
     output = args.output or root / "build" / "release" / "release-gate.json"
     output.parent.mkdir(parents=True, exist_ok=True)

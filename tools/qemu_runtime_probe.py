@@ -24,7 +24,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from boot_status import FAIL, NOT_VERIFIED, PASS, Record, exit_code
+import build_identity
+from boot_status import (
+    BLOCKED,
+    FAIL,
+    INVALID_EVIDENCE,
+    NOT_VERIFIED,
+    PASS,
+    TIMEOUT,
+    Record,
+    evaluate,
+    exit_code,
+)
 from lxos_meta import read_version, repo_root
 
 LOGIN_USER = "lxos"
@@ -383,6 +394,16 @@ def classify_failures(output: str) -> list[Record]:
     ]
 
 
+def error_status(exc: Exception) -> str:
+    """Classify a probe interruption without downgrading a real failure."""
+    text = str(exc).lower()
+    if "timeout" in text or "did not appear" in text or "did not complete" in text:
+        return TIMEOUT
+    if "missing" in text or "unavailable" in text or "prerequisite" in text:
+        return BLOCKED
+    return FAIL
+
+
 def write_report(
     path: Path,
     iso: Path,
@@ -390,10 +411,39 @@ def write_report(
     stats: dict[str, object],
     screenshot: Path,
     serial_log: Path,
+    *,
+    identity: dict[str, object] | None = None,
+    probe_status: str | None = None,
+    identity_mismatch: bool = False,
 ) -> dict[str, object]:
-    statuses = {item.name: item.status for item in records}
-    overall = PASS if all(statuses.get(name) == PASS for name in REQUIRED) else "NOT_VERIFIED"
+    all_records = list(records)
+    if probe_status:
+        all_records.append(Record("probe_execution", probe_status, "runtime probe interrupted"))
+    if identity_mismatch:
+        all_records.append(
+            Record(
+                "evidence_identity",
+                INVALID_EVIDENCE,
+                "runtime evidence does not match the frozen build identity",
+            )
+        )
+    overall = evaluate(all_records, REQUIRED)
+    iso_sha256 = sha256_file(iso)
+    identity_fields: dict[str, object] = {
+        "build_id": "",
+        "source_commit": "",
+        "source_tree_hash": "",
+        "identity_sha256": "",
+    }
+    if identity is not None:
+        identity_fields = {
+            "build_id": str(identity.get("build_id", "")),
+            "source_commit": str(identity.get("source_commit", "")),
+            "source_tree_hash": str(identity.get("source_tree_hash", "")),
+            "identity_sha256": str(identity.get("identity_sha256", "")),
+        }
     document = {
+        "schema_version": 2,
         "product": "LX OS",
         "version": read_version(repo_root()),
         "timestamp_utc": utc_now(),
@@ -401,17 +451,27 @@ def write_report(
             "QEMU/UEFI serial shell commands, QEMU monitor screendump and monitor link toggle"
         ),
         "iso": str(iso),
-        "iso_sha256": sha256_file(iso),
+        "iso_sha256": iso_sha256,
+        **identity_fields,
         "screenshot": str(screenshot),
         "screenshot_stats": stats,
         "serial_log": str(serial_log),
         "checks": [
-            {"name": item.name, "status": item.status, "detail": item.detail} for item in records
+            {"name": item.name, "status": item.status, "detail": item.detail}
+            for item in all_records
         ],
         "required": list(REQUIRED),
         "overall": overall,
         "exit_code": exit_code(overall),
     }
+    document["report_sha256"] = hashlib.sha256(
+        json.dumps(
+            {key: value for key, value in document.items() if key != "report_sha256"},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+    ).hexdigest()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     path.write_text(payload, encoding="utf-8")
@@ -426,11 +486,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vars", type=Path, default=Path("/usr/share/OVMF/OVMF_VARS_4M.fd"))
     parser.add_argument("--output-dir", type=Path, default=Path("build/test/reports"))
     parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument("--identity", type=Path, default=None)
     args = parser.parse_args(argv)
 
     if not args.iso.is_file() or not args.qemu.is_file() or not args.code.is_file():
         print("ERROR: ISO, QEMU or OVMF code file missing", file=sys.stderr)
         return 2
+    bound_identity: dict[str, object] | None = None
+    if args.identity is not None:
+        try:
+            bound_identity = build_identity.load_identity(args.identity)
+        except (OSError, ValueError, build_identity.IdentityError) as exc:
+            print(f"ERROR: unreadable build identity: {exc}", file=sys.stderr)
+            return 2
 
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -534,13 +602,25 @@ def main(argv: list[str] | None = None) -> int:
             stats,
             screenshot,
             serial_log,
+            identity=bound_identity,
         )
         print(f"STATUS: {document['overall']}")
         print(f"Report: {output_dir / 'runtime-evidence.json'}")
         return cast("int", document["exit_code"])
     except (OSError, RuntimeError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 5
+        status = error_status(exc)
+        print(f"ERROR ({status}): {exc}", file=sys.stderr)
+        document = write_report(
+            output_dir / "runtime-evidence.json",
+            args.iso,
+            [],
+            {"valid": False, "reason": str(exc)},
+            screenshot,
+            serial_log,
+            identity=bound_identity,
+            probe_status=status,
+        )
+        return cast("int", document["exit_code"])
     finally:
         if session is not None:
             session.close()

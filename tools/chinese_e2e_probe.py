@@ -12,6 +12,7 @@ NOT_VERIFIED rather than becoming a fake PASS.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import socket
@@ -21,7 +22,18 @@ import time
 from pathlib import Path
 from typing import Any
 
-from boot_status import FAIL, NOT_VERIFIED, PASS, Record, exit_code
+import build_identity
+from boot_status import (
+    BLOCKED,
+    FAIL,
+    INVALID_EVIDENCE,
+    NOT_VERIFIED,
+    PASS,
+    TIMEOUT,
+    Record,
+    evaluate,
+    exit_code,
+)
 from lxos_meta import read_version, repo_root
 
 BEGIN = "LXOS_CJK_BEGIN"
@@ -146,8 +158,39 @@ def ocr_text(path: Path, lang: str = "chi_sim") -> str:
     return result.stdout if result.returncode == 0 else ""
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _stage_status(
+    observations: dict[str, Any],
+    name: str,
+    ok: bool,
+    *,
+    fail_key: str = "",
+    timeout_key: str = "",
+    blocked_key: str = "",
+) -> str:
+    """Classify a stage without ever downgrading a real failure."""
+    if observations.get("evidence_identity_mismatch"):
+        return INVALID_EVIDENCE
+    if fail_key and observations.get(fail_key):
+        return FAIL
+    if timeout_key and observations.get(timeout_key):
+        return TIMEOUT
+    if name in observations.get("timeouts", []):
+        return TIMEOUT
+    if blocked_key and observations.get(blocked_key):
+        return BLOCKED
+    return PASS if ok else NOT_VERIFIED
+
+
 def assess_evidence(observations: dict[str, Any]) -> list[Record]:
-    """Map raw probe observations to honest, individually named records."""
+    """Map raw probe observations to honest, individually classified records."""
     boot = bool(observations.get("login_prompt"))
     login = bool(observations.get("shell_ready"))
     display = bool(observations.get("display_output"))
@@ -165,28 +208,52 @@ def assess_evidence(observations: dict[str, Any]) -> list[Record]:
     selected = any(fragment in ocr_after for fragment in EXPECTED_FRAGMENTS)
     no_forgery = not bool(observations.get("shell_file_created"))
 
-    def status(key: str, ok: bool) -> str:
-        fatal = {"probe_execution", "no_shell_file_forgery"}
-        return PASS if ok else (FAIL if key in fatal else NOT_VERIFIED)
-
-    values: dict[str, bool] = {
-        "live_boot": boot,
-        "live_login": login,
-        "display_available": display,
-        "input_focus_verified": focus,
-        "ime_environment": ime,
-        "editor_launched": editor,
-        # Typed pinyin is only proven end-to-end when real IME input produced
-        # the committed UTF-8 text in a focused editor.
-        "pinyin_typed": keys_sent and focus and ime and committed and no_forgery,
-        "candidate_window": candidate,
-        "candidate_selected": selected,
-        "text_committed": committed and no_forgery,
-        "save_reopen_compare": same_after_reopen and no_forgery,
-        "no_shell_file_forgery": no_forgery,
-        "ocr_available": bool(observations.get("ocr_engine")),
+    checks: dict[str, tuple[bool, str, str, str]] = {
+        "live_boot": (boot, "boot_failed", "live_boot", ""),
+        "live_login": (login, "login_failed", "live_login", ""),
+        "display_available": (display, "", "display", "display_blocked"),
+        "input_focus_verified": (focus, "focus_failed", "focus", ""),
+        "ime_environment": (ime, "", "ime", "ime_blocked"),
+        "editor_launched": (editor, "editor_failed", "editor", ""),
+        "pinyin_typed": (
+            keys_sent and focus and ime and committed and no_forgery,
+            "commit_failed",
+            "pinyin",
+            "",
+        ),
+        "candidate_window": (
+            candidate,
+            "candidate_window_failed",
+            "candidate_window",
+            "",
+        ),
+        "candidate_selected": (
+            selected,
+            "candidate_selection_failed",
+            "candidate_selection",
+            "",
+        ),
+        "text_committed": (
+            committed and no_forgery,
+            "commit_failed",
+            "text_commit",
+            "",
+        ),
+        "save_reopen_compare": (
+            same_after_reopen and no_forgery,
+            "reopen_failed",
+            "save_reopen",
+            "",
+        ),
+        "no_shell_file_forgery": (no_forgery, "shell_file_created", "", ""),
+        "ocr_available": (
+            bool(observations.get("ocr_engine")),
+            "",
+            "",
+            "ocr_blocked",
+        ),
     }
-    details = {
+    details: dict[str, str] = {
         "live_boot": "guest serial login prompt",
         "live_login": "guest shell PROBE_READY marker",
         "display_available": str(observations.get("display_output", ""))[:160],
@@ -201,9 +268,34 @@ def assess_evidence(observations: dict[str, Any]) -> list[Record]:
         "no_shell_file_forgery": "test file is never created by shell echo",
         "ocr_available": "Tesseract with chi_sim traineddata required for visual stages",
     }
-    records = [Record(name, status(name, value), details[name]) for name, value in values.items()]
+    records: list[Record] = []
+    for name, (ok, fail_key, timeout_key, blocked_key) in checks.items():
+        records.append(
+            Record(
+                name,
+                _stage_status(
+                    observations,
+                    name,
+                    ok,
+                    fail_key=fail_key,
+                    timeout_key=timeout_key,
+                    blocked_key=blocked_key,
+                ),
+                details[name],
+            )
+        )
     if observations.get("probe_error"):
-        records.append(Record("probe_execution", FAIL, str(observations["probe_error"])))
+        raw = str(observations["probe_error"])
+        lowered = raw.lower()
+        if observations.get("evidence_identity_mismatch"):
+            execution_status = INVALID_EVIDENCE
+        elif "timeout" in lowered or "did not appear" in lowered:
+            execution_status = TIMEOUT
+        elif "missing" in lowered or "prerequisite" in lowered or "unavailable" in lowered:
+            execution_status = BLOCKED
+        else:
+            execution_status = FAIL
+        records.append(Record("probe_execution", execution_status, raw))
     return records
 
 
@@ -216,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("build/iso/chinese-e2e"))
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--ocr-lang", default="chi_sim")
+    parser.add_argument("--identity", type=Path, default=None)
     args = parser.parse_args(argv)
 
     if not args.iso.is_file() or not args.qemu.is_file() or not args.code.is_file():
@@ -239,7 +332,11 @@ def main(argv: list[str] | None = None) -> int:
         "ocr_engine": ocr_available(args.ocr_lang),
         # The probe never writes the test file from the shell.
         "shell_file_created": False,
+        "timeouts": [],
     }
+    bound_identity: dict[str, Any] | None = None
+    if args.identity is not None:
+        bound_identity = build_identity.load_identity(args.identity)
     process = subprocess.Popen(
         qemu_command(args.qemu, args.iso, args.code, vars_copy, serial, monitor),
         stdout=subprocess.DEVNULL,
@@ -251,7 +348,8 @@ def main(argv: list[str] | None = None) -> int:
         boot = wait_for(serial_sock, "login:", args.timeout)
         observations["login_prompt"] = "login:" in boot
         if not observations["login_prompt"]:
-            raise RuntimeError("live login prompt did not appear")
+            observations["timeouts"].append("live_boot")
+            raise RuntimeError("live boot timeout: login prompt did not appear")
         serial_send(serial_sock, "")
         time.sleep(0.3)
         serial_send(serial_sock, "lxos")
@@ -260,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(0.5)
         serial_send(serial_sock, "echo PROBE_READY")
         observations["shell_ready"] = "PROBE_READY" in wait_for(serial_sock, "PROBE_READY", 30)
+        if not observations["shell_ready"]:
+            observations["timeouts"].append("live_login")
 
         def guest(command: str, marker: str, timeout: float = 30.0) -> str:
             serial_send(serial_sock, f"echo {marker}")
@@ -267,22 +367,26 @@ def main(argv: list[str] | None = None) -> int:
             serial_send(serial_sock, f"echo {marker}_END")
             captured = wait_for(serial_sock, f"{marker}_END", timeout)
             if marker not in captured:
+                observations["timeouts"].append(marker)
                 return ""
             return captured.split(marker, 1)[1].split(f"{marker}_END", 1)[0].strip()
 
         display_output = guest("echo DISPLAY=$DISPLAY; ls /tmp/.X11-unix 2>/dev/null", "CJKDSP")
         observations["display_output"] = display_output
+        observations["display_blocked"] = not bool(display_output)
         focus_window = guest(
             "DISPLAY=:0 xdotool getactivewindow getwindowname 2>/dev/null "
             "|| DISPLAY=:0 xprop -root _NET_ACTIVE_WINDOW 2>/dev/null",
             "CJKFOC",
         )
         observations["focus_window"] = focus_window
+        observations["focus_failed"] = not bool(focus_window)
         ime_env = guest(
             "env | grep -Ei 'INPUT_METHOD|GTK_IM_MODULE|QT_IM_MODULE|XMODIFIERS' || true",
             "CJKIME",
         )
         observations["ime_environment"] = ime_env
+        observations["ime_blocked"] = not bool(ime_env)
 
         # Launch a real graphical editor; the text file must be created and
         # saved through the GUI, never through a serial shell echo.
@@ -294,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
             "CJKWIN",
         )
         observations["editor_window"] = editor_window
+        observations["editor_failed"] = not bool(editor_window)
         if editor_window:
             monitor_command(monitor_sock, "sendkey z h o n g w e n")
             observations["pinyin_sent"] = True
@@ -301,12 +406,18 @@ def main(argv: list[str] | None = None) -> int:
             monitor_command(monitor_sock, "screendump " + str(screenshot_before))
             if observations["ocr_engine"]:
                 observations["ocr_before"] = ocr_text(screenshot_before, args.ocr_lang)
+                observations["candidate_window_failed"] = not any(
+                    fragment in observations["ocr_before"] for fragment in EXPECTED_FRAGMENTS
+                )
             # Commit the candidate and save through the keyboard.
             monitor_command(monitor_sock, "sendkey spc")
             time.sleep(1)
             monitor_command(monitor_sock, "screendump " + str(screenshot_after))
             if observations["ocr_engine"]:
                 observations["ocr_after"] = ocr_text(screenshot_after, args.ocr_lang)
+                observations["candidate_selection_failed"] = not any(
+                    fragment in observations["ocr_after"] for fragment in EXPECTED_FRAGMENTS
+                )
             monitor_command(monitor_sock, "sendkey ret")
             time.sleep(0.5)
             monitor_command(monitor_sock, "sendkey ctrl-s")
@@ -315,6 +426,9 @@ def main(argv: list[str] | None = None) -> int:
                 "if [ -f /tmp/lxos-cjk.txt ]; then cat /tmp/lxos-cjk.txt; else echo NOFILE; fi",
                 BEGIN,
             )
+            observations["commit_failed"] = not any(
+                fragment in observations["committed_text"] for fragment in EXPECTED_FRAGMENTS
+            )
             # Reopen the saved file and compare the UTF-8 bytes again.
             guest(" DISPLAY=:0 xdotool key ctrl-w >/dev/null 2>&1 || true", "CJKWC")
             guest("DISPLAY=:0 mousepad /tmp/lxos-cjk.txt >/dev/null 2>&1 &", "CJKREOP")
@@ -322,6 +436,10 @@ def main(argv: list[str] | None = None) -> int:
             observations["reopened_text"] = guest(
                 "if [ -f /tmp/lxos-cjk.txt ]; then cat /tmp/lxos-cjk.txt; else echo NOFILE; fi",
                 BEGIN,
+            )
+            observations["reopen_failed"] = (
+                not observations["commit_failed"]
+                and observations["reopened_text"].strip() != observations["committed_text"].strip()
             )
         serial_log.write_text(
             json.dumps(observations, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -336,16 +454,33 @@ def main(argv: list[str] | None = None) -> int:
             process.kill()
 
     records = assess_evidence(observations)
-    overall = (
-        PASS
-        if all(
-            any(record.name == name and record.status == PASS for record in records)
-            for name in EVIDENCE_CHECKS
+    overall = evaluate(records, EVIDENCE_CHECKS)
+    iso_sha256 = sha256_file(args.iso)
+    identity_fields: dict[str, Any] = {
+        "iso_sha256": iso_sha256,
+        "build_id": "",
+        "source_commit": "",
+        "source_tree_hash": "",
+        "identity_sha256": "",
+    }
+    if bound_identity is not None:
+        identity_fields.update(
+            {
+                "build_id": str(bound_identity.get("build_id", "")),
+                "source_commit": str(bound_identity.get("source_commit", "")),
+                "source_tree_hash": str(bound_identity.get("source_tree_hash", "")),
+                "identity_sha256": str(bound_identity.get("identity_sha256", "")),
+            }
         )
-        else NOT_VERIFIED
-    )
+        if (
+            str(bound_identity.get("iso_sha256", iso_sha256)) != iso_sha256
+            and str(bound_identity.get("iso_sha256", "")) != ""
+        ):
+            observations["evidence_identity_mismatch"] = True
+            records = assess_evidence(observations)
+            overall = evaluate(records, EVIDENCE_CHECKS)
     document = {
-        "schema_version": 2,
+        "schema_version": 3,
         "product": "LX OS",
         "version": read_version(repo_root()),
         "evidence_method": (
@@ -353,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
             "OCR and serial UTF-8 readback (no shell-created test file)"
         ),
         "iso": str(args.iso),
+        **identity_fields,
         "observations": observations,
         "checks": [
             {
@@ -368,6 +504,14 @@ def main(argv: list[str] | None = None) -> int:
         "overall": overall,
         "exit_code": exit_code(overall),
     }
+    document["report_sha256"] = hashlib.sha256(
+        json.dumps(
+            {key: value for key, value in document.items() if key != "report_sha256"},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+    ).hexdigest()
     output = output_dir / "chinese-e2e.json"
     output.write_text(
         json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"

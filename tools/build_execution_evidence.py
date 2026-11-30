@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -32,6 +33,34 @@ INDEPENDENCE_VERIFIED = "INDEPENDENCE_VERIFIED"
 INDEPENDENCE_NOT_VERIFIED = "INDEPENDENCE_NOT_VERIFIED"
 INDEPENDENCE_FAILED = "INDEPENDENCE_FAILED"
 SAME_HOST = "SAME_HOST"
+
+# Trusted platform identity is an explicit capability, not a self-report.  An
+# HMAC-signed attestation binds the execution identity to the hashes of the
+# real artifacts.  Without the trust-root key the attestation can never be
+# verified, so INDEPENDENCE_VERIFIED is unreachable.
+ATTESTATION_FIELD = "platform_attestation"
+ATTESTATION_VERSION = 1
+ATTESTATION_CLAIM_FIELDS = (
+    "build_id",
+    "source_commit",
+    "source_tree_hash",
+    "build_config_hash",
+    "execution_id",
+    "execution_nonce",
+    "runner_id",
+    "host_id",
+    "ci_run_id",
+    "ci_run_attempt",
+    "ci_provider",
+    "ci_workflow",
+    "ci_job_id",
+    "build_log_sha256",
+    "iso_sha256",
+    "manifest_sha256",
+)
+IDENTITY_PRESENT = "PRESENT"
+IDENTITY_MISSING = "MISSING"
+IDENTITY_INVALID = "INVALID"
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BUILD_ID_RE = build_identity.BUILD_ID_RE
@@ -76,6 +105,172 @@ def canonical_hash(value: dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     ).hexdigest()
+
+
+def _identity_fields(document: dict[str, Any]) -> dict[str, Any]:
+    """Normalize raw fields without any trust decision (no recursion)."""
+    doc = document if isinstance(document, dict) else {}
+
+    def text(key: str) -> str:
+        value = doc.get(key, "")
+        return value if isinstance(value, str) else str(value) if value is not None else ""
+
+    return {
+        "build_id": text("build_id"),
+        "build_type": text("build_type"),
+        "source_commit": text("source_commit"),
+        "source_tree_hash": text("source_tree_hash"),
+        "build_config_hash": text("build_config_hash"),
+        "build_environment_hash": text("build_environment_hash"),
+        "execution_id": text("execution_id"),
+        "execution_nonce": text("execution_nonce"),
+        "runner_id": text("runner_id"),
+        "host_id": text("host_id"),
+        "ci_run_id": text("ci_run_id"),
+        "ci_run_attempt": text("ci_run_attempt"),
+        "ci_provider": text("ci_provider"),
+        "ci_workflow": text("ci_workflow"),
+        "ci_job_id": text("ci_job_id"),
+        "build_log_sha256": text("build_log_sha256"),
+        "iso_sha256": text("iso_sha256"),
+        "manifest_sha256": text("manifest_sha256"),
+        "started_at_utc": text("started_at_utc"),
+        "finished_at_utc": text("finished_at_utc"),
+        "status": text("status"),
+        "exit_code": doc.get("exit_code"),
+        "signature_verification": text("signature_verification") or NOT_VERIFIED,
+    }
+
+
+def _attestation_claims(document: dict[str, Any]) -> dict[str, str]:
+    """Select only identity fields that are bound by a platform attestation."""
+    identity = _identity_fields(document)
+    return {key: str(identity.get(key, "")) for key in ATTESTATION_CLAIM_FIELDS}
+
+
+def sign_platform_attestation(document: dict[str, Any], *, key: bytes) -> dict[str, Any]:
+    """Sign the execution identity with a real trust-root HMAC-SHA256 key.
+
+    The signature binds identity, runner/host, CI run, workflow/job and the
+    recomputed log/ISO/manifest hashes.  It is deliberately not produced by
+    default: a caller that controls the trust root must supply the key.
+    """
+    if not isinstance(key, bytes) or len(key) < 16:
+        raise ValueError("attestation key must be at least 16 bytes")
+    claims = _attestation_claims(document)
+    payload = json.dumps(claims, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    signature = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {"version": ATTESTATION_VERSION, "claims": claims, "signature": signature}
+
+
+def verify_platform_attestation(
+    document: dict[str, Any], *, key: bytes | None = None
+) -> tuple[bool, str]:
+    """Verify a signed attestation; an absent verifier/key never authenticates."""
+    if not isinstance(key, bytes) or len(key) < 16:
+        return False, "no trusted platform attestation verifier/key supplied"
+    field = document.get(ATTESTATION_FIELD) if isinstance(document, dict) else None
+    if not isinstance(field, dict):
+        return False, "no platform attestation field in execution evidence"
+    if field.get("version") != ATTESTATION_VERSION:
+        return False, f"unsupported attestation version={field.get('version')!r}"
+    signature = field.get("signature")
+    if not isinstance(signature, str) or not SHA256_RE.fullmatch(signature):
+        return False, "attestation signature is absent or malformed"
+    claims = field.get("claims")
+    if not isinstance(claims, dict) or set(claims) != set(ATTESTATION_CLAIM_FIELDS):
+        return False, "attestation claims do not match the required claim set"
+    if claims != _attestation_claims(document):
+        return False, "attestation claims do not match the execution identity"
+    payload = json.dumps(claims, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    expected = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        return False, "attestation signature does not verify against the trust root"
+    return True, "platform attestation verified against the trust root"
+
+
+def attestation_status(document: dict[str, Any], *, key: bytes | None = None) -> tuple[str, str]:
+    """Map attestation verification to a boot_status-compatible record status."""
+    verified, detail = verify_platform_attestation(document, key=key)
+    if verified:
+        return PASS, detail
+    if not isinstance(key, bytes) or len(key) < 16:
+        # Missing capability is an honest NOT_VERIFIED, never a forgery claim.
+        return NOT_VERIFIED, "no trusted platform attestation verifier/key supplied"
+    return FAIL, detail
+
+
+def load_attestation_key(path: Path | None) -> bytes | None:
+    """Read a trust-root key from a real file; never invent one."""
+    if path is None:
+        return None
+    key = Path(path).read_bytes()
+    if len(key) < 16:
+        raise ValueError(f"attestation key is too short: {path}")
+    return key
+
+
+def execution_identity(
+    document: dict[str, Any], *, attestation_key: bytes | None = None
+) -> dict[str, Any]:
+    """Return a normalized identity view for gate consumers.
+
+    This is intentionally read-only and additive: it never changes the stored
+    evidence and never upgrades an untrusted self-report into a PASS.  Callers
+    must combine ``identity_status`` with attestation verification before
+    claiming an independent build.
+    """
+    doc = document if isinstance(document, dict) else {}
+    identity: dict[str, Any] = _identity_fields(doc)
+    att_status, _ = attestation_status(doc, key=attestation_key)
+    identity["attestation_status"] = att_status
+
+    core = (
+        "build_id",
+        "source_commit",
+        "source_tree_hash",
+        "build_config_hash",
+        "execution_id",
+        "execution_nonce",
+        "runner_id",
+        "build_log_sha256",
+        "iso_sha256",
+        "manifest_sha256",
+    )
+    patterns = {
+        "build_id": BUILD_ID_RE,
+        "source_commit": FULL_SHA_RE,
+        "source_tree_hash": SHA256_RE,
+        "build_config_hash": SHA256_RE,
+        "execution_id": EXECUTION_ID_RE,
+        "execution_nonce": NONCE_RE,
+        "build_log_sha256": SHA256_RE,
+        "iso_sha256": SHA256_RE,
+        "manifest_sha256": SHA256_RE,
+    }
+    populated = [key for key in core if identity[key]]
+    if not populated:
+        identity["identity_status"] = IDENTITY_MISSING
+        return identity
+    schema_ok = (
+        doc.get("schema_version") == SCHEMA_VERSION and doc.get("schema") == EXECUTION_SCHEMA
+    )
+    fields_ok = all(bool(patterns[key].fullmatch(identity[key])) for key in patterns)
+    environment_ok = isinstance(doc.get("build_environment"), dict) and bool(
+        doc.get("build_environment")
+    )
+    success_ok = doc.get("exit_code") == 0 and identity["status"] == "PASS"
+    env_hash_ok = (
+        identity["build_environment_hash"] == canonical_hash(doc["build_environment"])
+        if environment_ok
+        else False
+    )
+    identity["identity_status"] = (
+        IDENTITY_PRESENT
+        if schema_ok and len(populated) == len(core) and fields_ok and env_hash_ok and success_ok
+        else IDENTITY_INVALID
+    )
+    return identity
 
 
 def _atomic_write_json(output: Path, document: dict[str, Any]) -> None:
@@ -131,6 +326,7 @@ def new_execution_evidence(
         "runner_id": runner_id or ci.get("runner", "local-runner"),
         "host_id": host_id or ci.get("runner", "local-host"),
         "ci_job_id": job_id or ci.get("job", ""),
+        "ci_workflow": ci.get("workflow", ci.get("workflow_ref", ci.get("workflow_id", ""))),
         "ci_run_id": ci.get("run_id", ""),
         "ci_run_attempt": ci.get("run_attempt", ""),
         "ci_provider": ci.get("provider", "local"),
@@ -219,6 +415,16 @@ def verify_evidence(
         PASS if BUILD_ID_RE.fullmatch(build_id) else FAIL,
         f"build_id={build_id!r}",
     )
+    add(
+        "execution_build_type",
+        PASS if document.get("build_type") == "trusted" else FAIL,
+        f"build_type={document.get('build_type')!r}",
+    )
+    add(
+        "execution_identity_present",
+        PASS if execution_identity(document)["identity_status"] == IDENTITY_PRESENT else FAIL,
+        "all identity fields present, well formed and finalized successfully",
+    )
     if expected_build_id:
         add(
             "execution_expected_build_id",
@@ -244,6 +450,7 @@ def verify_evidence(
         ("execution_config_hash", document.get("build_config_hash"), SHA256_RE),
         ("execution_log_hash_field", document.get("build_log_sha256"), SHA256_RE),
         ("execution_iso_hash_field", document.get("iso_sha256"), SHA256_RE),
+        ("execution_manifest_hash_field", document.get("manifest_sha256"), SHA256_RE),
     ):
         add(
             name,
@@ -324,13 +531,23 @@ def compare_evidence(
     iso_b: Path | None = None,
     manifest_b: Path | None = None,
     expected_commit: str | None = None,
+    expected_build_id: str | None = None,
+    attestation_key: bytes | None = None,
 ) -> tuple[str, list[Record]]:
-    """Compare two executions and return the independence trust boundary."""
+    """Compare two executions across the whole build trust boundary.
+
+    Different paths, run ids, execution ids or nonces are never independence
+    evidence on their own.  Both records must be structurally sound, bound to
+    the real log/ISO/manifest, derived from the same commit, free of reused
+    artifacts and cross-execution contamination, and authenticated by a real
+    trusted platform attestation before INDEPENDENCE_VERIFIED is possible.
+    """
     records = verify_evidence(
         document_a,
         log_path=log_a,
         iso_path=iso_a,
         manifest_path=manifest_a,
+        expected_build_id=expected_build_id,
         expected_commit=expected_commit,
     )
     records.extend(
@@ -340,75 +557,187 @@ def compare_evidence(
             log_path=log_b,
             iso_path=iso_b,
             manifest_path=manifest_b,
+            expected_build_id=expected_build_id,
             expected_commit=expected_commit,
         )
     )
-    for name, key in (
-        ("independent_build_ids", "build_id"),
-        ("independent_execution_ids", "execution_id"),
-        ("independent_nonces", "execution_nonce"),
+
+    def add(name: str, status: str, detail: str) -> None:
+        records.append(Record(name, status, detail))
+
+    id_a = execution_identity(document_a)
+    id_b = execution_identity(document_b)
+
+    # Contradictory evidence (a FAIL) is stronger than merely missing evidence.
+    structural_fail = any(rec.status == FAIL for rec in records)
+    missing_evidence = any(
+        rec.status == NOT_VERIFIED and not rec.name.endswith("execution_signature")
+        for rec in records
+    )
+
+    def distinct(name: str, key: str) -> bool:
+        left, right = id_a[key], id_b[key]
+        ok = bool(left) and bool(right) and left != right
+        add(name, PASS if ok else FAIL, f"A={left!r} B={right!r}")
+        return ok
+
+    build_ids_distinct = distinct("independent_build_ids", "build_id")
+    execution_ids_distinct = distinct("independent_execution_ids", "execution_id")
+    nonces_distinct = distinct("independent_nonces", "execution_nonce")
+
+    def runner_or_host(name: str, key: str) -> None:
+        left, right = id_a[key], id_b[key]
+        if left and right and left == right:
+            status, detail = SAME_HOST, f"both builds report the same {key}: {left!r}"
+        elif left and right:
+            status, detail = PASS, f"A={left!r} B={right!r}"
+        else:
+            status, detail = NOT_VERIFIED, f"A={left!r} B={right!r}"
+        add(name, status, detail)
+
+    # Same runner/host is an honest distinct status, not a contradiction.
+    runner_or_host("independent_runners", "runner_id")
+    runner_or_host("independent_hosts", "host_id")
+
+    commit_a, commit_b = id_a["source_commit"], id_b["source_commit"]
+    commits_equal = (
+        bool(commit_a) and bool(FULL_SHA_RE.fullmatch(commit_a)) and commit_a == commit_b
+    )
+    add(
+        "same_source_commit",
+        PASS if commits_equal else FAIL,
+        f"A={commit_a!r} B={commit_b!r}",
+    )
+
+    # Reused artifacts detached from an execution record: same file, symlink or
+    # hard link.  Byte-identical *output* from two distinct executions is not
+    # treated as copying; the per-execution attestation binds each artifact.
+    same_artifact_path = False
+    for name, left, right in (
+        ("independent_logs", log_a, log_b),
+        ("independent_isos", iso_a, iso_b),
+        ("independent_manifests", manifest_a, manifest_b),
     ):
-        add_status = (
-            PASS if document_a.get(key) and document_a.get(key) != document_b.get(key) else FAIL
+        if left is None or right is None:
+            add(name, NOT_VERIFIED, f"A={left} B={right}")
+            continue
+        reused = left.resolve() == right.resolve()
+        same_artifact_path = same_artifact_path or reused
+        add(name, FAIL if reused else PASS, f"A={left} B={right} same_path={reused}")
+
+    # A log that carries the other execution's build id is cross-mixed evidence.
+    log_isolation_ok = True
+    for name, log, own_build_id, other_build_id in (
+        ("log_a_isolation", log_a, id_a["build_id"], id_b["build_id"]),
+        ("b_log_b_isolation", log_b, id_b["build_id"], id_a["build_id"]),
+    ):
+        if log is None or not log.is_file():
+            add(name, NOT_VERIFIED, "log not supplied")
+            continue
+        text = log.read_text(encoding="utf-8", errors="replace")
+        contaminated = own_build_id in text and bool(other_build_id) and other_build_id in text
+        log_isolation_ok = log_isolation_ok and not contaminated
+        add(
+            name,
+            FAIL if contaminated else PASS,
+            f"log={log} own_build_id={own_build_id!r} other_build_id={other_build_id!r}",
         )
-        records.append(
-            Record(name, add_status, f"A={document_a.get(key)!r} B={document_b.get(key)!r}")
-        )
-    records.append(
-        Record(
-            "independent_logs",
-            PASS
-            if log_a is not None and log_b is not None and log_a.resolve() != log_b.resolve()
-            else FAIL,
-            f"A={log_a} B={log_b}",
-        )
+
+    ci_identity_ok = all(
+        bool(identity["ci_provider"]) and bool(identity["ci_job_id"]) for identity in (id_a, id_b)
     )
-    records.append(
-        Record(
-            "execution_signature",
-            NOT_VERIFIED,
-            "no signature verifier supplied (extension reserved; never a PASS by default)",
-        )
+    add(
+        "ci_identity_recorded",
+        PASS if ci_identity_ok else NOT_VERIFIED,
+        f"A=({id_a['ci_provider']!r},{id_a['ci_run_id']!r},{id_a['ci_run_attempt']!r},"
+        f"{id_a['ci_workflow']!r},{id_a['ci_job_id']!r}) "
+        f"B=({id_b['ci_provider']!r},{id_b['ci_run_id']!r},{id_b['ci_run_attempt']!r},"
+        f"{id_b['ci_workflow']!r},{id_b['ci_job_id']!r})",
     )
-    return _independence(records, document_a, document_b, log_a is not None and log_b is not None)
+    missing_evidence = missing_evidence or not ci_identity_ok
+
+    run_a = (id_a["ci_run_id"], id_a["ci_run_attempt"])
+    run_b = (id_b["ci_run_id"], id_b["ci_run_attempt"])
+    runs_distinct = bool(run_a[0]) and bool(run_b[0]) and run_a != run_b
+    add(
+        "distinct_ci_runs",
+        PASS if runs_distinct else NOT_VERIFIED,
+        f"A={run_a} B={run_b}; a different run id/attempt is necessary but never sufficient",
+    )
+
+    attestation_a, detail_a = attestation_status(document_a, key=attestation_key)
+    attestation_b, detail_b = attestation_status(document_b, key=attestation_key)
+    add("execution_platform_attestation", attestation_a, f"A: {detail_a}")
+    add("b_execution_platform_attestation", attestation_b, f"B: {detail_b}")
+    forged_attestation = FAIL in (attestation_a, attestation_b)
+    attestation_verified = attestation_a == PASS and attestation_b == PASS
+    add(
+        "execution_signature",
+        NOT_VERIFIED,
+        "no signature verifier supplied (extension reserved; never a PASS by default)",
+    )
+
+    contradictory = (
+        structural_fail
+        or not (build_ids_distinct and execution_ids_distinct and nonces_distinct and commits_equal)
+        or same_artifact_path
+        or not log_isolation_ok
+        or forged_attestation
+    )
+    return _independence(
+        records,
+        contradictory=contradictory,
+        missing_evidence=missing_evidence,
+        same_host=bool(id_a["host_id"]) and id_a["host_id"] == id_b["host_id"],
+        same_runner=bool(id_a["runner_id"]) and id_a["runner_id"] == id_b["runner_id"],
+        runs_distinct=runs_distinct,
+        attestation_verified=attestation_verified,
+    )
 
 
 def _independence(
-    records: list[Record], a: dict[str, Any], b: dict[str, Any], logs_present: bool
+    records: list[Record],
+    *,
+    contradictory: bool,
+    missing_evidence: bool,
+    same_host: bool,
+    same_runner: bool,
+    runs_distinct: bool,
+    attestation_verified: bool,
 ) -> tuple[str, list[Record]]:
-    mandatory = [rec for rec in records if not rec.name.endswith("execution_signature")]
-    if any(rec.status == FAIL for rec in mandatory) or not logs_present:
-        return INDEPENDENCE_FAILED, records
-    host_same = a.get("host_id") and a.get("host_id") == b.get("host_id")
-    runner_same = a.get("runner_id") and a.get("runner_id") == b.get("runner_id")
-    if host_same or runner_same:
-        records.append(
-            Record(
-                "independence_boundary",
-                SAME_HOST,
-                "two executions proven, but not two independent hosts",
-            )
+    def boundary(status: str, detail: str) -> tuple[str, list[Record]]:
+        records.append(Record("independence_boundary", status, detail))
+        return status, records
+
+    if contradictory:
+        return boundary(
+            INDEPENDENCE_FAILED, "contradictory, copied or cross-mixed execution evidence"
         )
-        return SAME_HOST, records
-    run_a = (str(a.get("ci_run_id", "")), str(a.get("ci_run_attempt", "")))
-    run_b = (str(b.get("ci_run_id", "")), str(b.get("ci_run_attempt", "")))
-    if run_a != run_b and any(run_a) and any(run_b):
-        records.append(
-            Record(
-                "independence_boundary",
-                INDEPENDENCE_VERIFIED,
-                "distinct CI run id/attempt and distinct runner identity",
-            )
+    if missing_evidence:
+        return boundary(INDEPENDENCE_NOT_VERIFIED, "incomplete or untrustworthy execution evidence")
+    if same_host or same_runner:
+        return boundary(
+            SAME_HOST,
+            "two executions proven, but same host or runner; not two independent hosts",
         )
-        return INDEPENDENCE_VERIFIED, records
+    if not runs_distinct:
+        return boundary(
+            INDEPENDENCE_NOT_VERIFIED,
+            "same CI run/attempt; run identity alone never proves independence",
+        )
+    if not attestation_verified:
+        return boundary(
+            INDEPENDENCE_NOT_VERIFIED,
+            "no verified trusted platform attestation; independence cannot be claimed",
+        )
     records.append(
         Record(
-            "independence_boundary",
-            INDEPENDENCE_NOT_VERIFIED,
-            "distinct execution identity but no trusted CI/runner source",
+            "independent_verified_build",
+            PASS,
+            "distinct execution, runner, host and CI run with verified platform attestation",
         )
     )
-    return INDEPENDENCE_NOT_VERIFIED, records
+    return boundary(INDEPENDENCE_VERIFIED, "two independently attested builds on different hosts")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -427,6 +756,7 @@ def main(argv: list[str] | None = None) -> int:
     final.add_argument("--log", type=Path, required=True)
     final.add_argument("--iso", type=Path, required=True)
     final.add_argument("--manifest", type=Path, default=None)
+    final.add_argument("--attestation-key", type=Path, default=None)
     final.add_argument("--output", type=Path, required=True)
     verify = sub.add_parser("verify", help="verify one execution record")
     verify.add_argument("--evidence", type=Path, required=True)
@@ -434,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--iso", type=Path, default=None)
     verify.add_argument("--manifest", type=Path, default=None)
     verify.add_argument("--expected-commit", default=None)
+    verify.add_argument("--attestation-key", type=Path, default=None)
     args = parser.parse_args(argv)
 
     if args.command == "init":
@@ -455,10 +786,20 @@ def main(argv: list[str] | None = None) -> int:
         finalize_execution_evidence(
             document, log_path=args.log, iso_path=args.iso, manifest_path=args.manifest
         )
+        key = load_attestation_key(args.attestation_key)
+        if key is not None:
+            document[ATTESTATION_FIELD] = sign_platform_attestation(document, key=key)
         write_evidence(document, args.output)
         print(f"{args.output}: {document['status']}")
         return 0
     document = load_evidence(args.evidence)
+    key = load_attestation_key(args.attestation_key)
+    attestation_status_text, attestation_detail = attestation_status(document, key=key)
+    if attestation_status_text != PASS:
+        print(
+            f"{attestation_status_text}: execution_platform_attestation: {attestation_detail}",
+            file=sys.stderr,
+        )
     records = verify_evidence(
         document,
         log_path=args.log,

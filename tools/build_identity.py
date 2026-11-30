@@ -32,9 +32,43 @@ FAIL = "FAIL"
 NOT_VERIFIED = "NOT VERIFIED"
 NOT_APPLICABLE = "NOT_APPLICABLE"
 
-IDENTITY_SCHEMA_VERSION = 2
+IDENTITY_SCHEMA_VERSION = 3
+INPUT_MANIFEST_SCHEMA_VERSION = 1
 RACE_SETTLE_SECONDS = 0.05
 HASHABLE_FILE_LIMIT = 8 * 1024 * 1024
+
+# Paths whose contents actually define the build.  Ignored files inside these
+# prefixes are real build inputs and MUST be hashed in full, not merely listed.
+BUILD_INPUT_PREFIXES: tuple[str, ...] = (
+    "VERSION",
+    "Makefile",
+    "pyproject.toml",
+    "config/",
+    "scripts/",
+    "tools/",
+)
+
+# Stable, auditable exclusion rules.  Their *rules* are part of the identity;
+# the number of generated files matching them is not (build outputs change on
+# every run and must not invalidate an otherwise unchanged input manifest).
+EXCLUSION_RULES: tuple[tuple[str, str], ...] = (
+    (".git/", "git internals are not build inputs"),
+    ("build/", "generated build outputs are rebuilt from inputs, not inputs"),
+    ("dist/", "generated distribution artifacts are not build inputs"),
+    (".venv/", "local Python virtual environment is not an ISO build input"),
+    (".pytest_cache/", "test cache is not a build input"),
+    (".mypy_cache/", "type-check cache is not a build input"),
+    (".ruff_cache/", "lint cache is not a build input"),
+    (".tox/", "tox environment is not a build input"),
+    ("node_modules/", "installed dependencies are not tracked build inputs"),
+    ("__pycache__/", "Python bytecode cache is generated, not a build input"),
+    (".pyc", "Python bytecode is generated, not a build input"),
+    (".pyo", "Python bytecode is generated, not a build input"),
+    (".iso", "generated ISO image is an output, not a build input"),
+    (".log", "generated log is an output, not a build input"),
+    (".tmp", "temporary file is not a build input"),
+    (".swp", "editor swap file is not a build input"),
+)
 
 REQUIRED_FIELDS: tuple[str, ...] = (
     "schema_version",
@@ -63,6 +97,12 @@ REQUIRED_FIELDS: tuple[str, ...] = (
     "ci_job",
     "ci_repository",
     "ci_runner",
+    "input_manifest_schema",
+    "input_manifest_sha256",
+    "input_manifest_build_files",
+    "input_manifest_non_build_files",
+    "input_manifest_excluded_files",
+    "input_manifest_ignored_build_files",
     "identity_sha256",
 )
 
@@ -204,6 +244,7 @@ def _count(value: object) -> int:
 
 def _source_snapshot_once(root: Path) -> dict[str, object]:
     tree = git_tree_hash(root)
+    manifest = input_manifest(root)
     diff = _run_git(root, "diff", "--binary", "HEAD", binary=True)
     if not isinstance(diff, bytes):
         diff = diff.encode("utf-8")
@@ -258,6 +299,7 @@ def _source_snapshot_once(root: Path) -> dict[str, object]:
                 _file_fingerprint(root, path.relative_to(root).as_posix())
                 for path in _build_config_files(root)
             ],
+            "input_manifest": manifest["manifest_sha256"],
         }
     )
     return {
@@ -272,6 +314,11 @@ def _source_snapshot_once(root: Path) -> dict[str, object]:
         "submodule_hash": submodule_hash,
         "file_mode_hash": mode_hash,
         "delta_hash": delta_hash,
+        "input_manifest_sha256": manifest["manifest_sha256"],
+        "input_manifest_build_files": manifest["counts"]["build_input"],
+        "input_manifest_non_build_files": manifest["counts"]["non_build_input"],
+        "input_manifest_excluded_files": manifest["counts"]["excluded"],
+        "input_manifest_ignored_build_files": manifest["counts"]["ignored_build_input"],
     }
 
 
@@ -314,6 +361,220 @@ def build_config_hash(root: Path) -> str:
         digest.update(hashlib.sha256(path.read_bytes()).digest())
         digest.update(b"\n")
     return digest.hexdigest()
+
+
+def git_tracked_files(root: Path) -> set[str]:
+    raw = _run_git(root, "ls-files", "-z", binary=True)
+    if not isinstance(raw, bytes):
+        raw = raw.encode("utf-8")
+    return {item.decode("utf-8", "surrogateescape") for item in raw.split(b"\0") if item}
+
+
+def _excluded_reason(relative: str) -> str:
+    """Return an explicit exclusion reason, or '' when the path is in scope."""
+    parts = relative.split("/")
+    for rule, reason in EXCLUSION_RULES:
+        if rule.endswith("/"):
+            component = rule[:-1]
+            if component in parts or relative.startswith(rule):
+                return reason
+        elif rule.startswith("."):
+            if relative.endswith(rule) or rule in parts:
+                return reason
+        elif relative.endswith(rule):
+            return reason
+    return ""
+
+
+def _is_build_input_path(relative: str) -> bool:
+    return any(
+        relative == prefix or relative.startswith(prefix + "/")
+        for prefix in BUILD_INPUT_PREFIXES
+        if not prefix.endswith("/")
+    ) or any(relative.startswith(prefix) for prefix in BUILD_INPUT_PREFIXES if prefix.endswith("/"))
+
+
+def _secure_file_hash(path: Path, root: Path) -> tuple[str, int]:
+    """Stream the FULL content of a file and detect replacement during reading."""
+    try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise IdentityError(f"not a regular file: {path}")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                raise IdentityRaceError(f"file was replaced while hashing: {path}")
+            digest = hashlib.sha256()
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        finally:
+            os.close(descriptor)
+        after = path.lstat()
+    except IdentityError:
+        raise
+    except OSError as exc:
+        raise IdentityError(f"cannot hash build input {path}: {exc}") from exc
+
+    def fingerprint(info: os.stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+        )
+
+    if fingerprint(before) != fingerprint(after):
+        raise IdentityRaceError(f"file changed while hashing: {path}")
+    return digest.hexdigest(), after.st_size
+
+
+def _symlink_target_hash(path: Path, root: Path) -> tuple[str, str, int]:
+    try:
+        target = os.readlink(path)
+        destination = Path(target)
+        if destination.is_absolute():
+            raise IdentityError(f"absolute symlink in source tree: {path} -> {target}")
+        resolved = (path.parent / destination).resolve()
+        root_resolved = root.resolve()
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError as exc:
+            raise IdentityError(f"symlink escapes the source tree: {path} -> {target}") from exc
+    except IdentityError:
+        raise
+    except OSError as exc:
+        raise IdentityError(f"cannot inspect symlink {path}: {exc}") from exc
+    payload = target.encode("utf-8", "surrogateescape")
+    return hashlib.sha256(payload).hexdigest(), target, len(payload)
+
+
+def input_manifest(root: Path) -> dict[str, Any]:
+    """Build a complete, classified manifest of every source-tree input.
+
+    Every included file is hashed by full content (including large files and
+    ignored files that are genuinely used by the build).  Excluded paths carry
+    an explicit, auditable reason.  Any read/hash failure raises IdentityError
+    so no trustworthy identity can be produced from a partial manifest.
+    """
+    root = Path(root)
+    tracked = git_tracked_files(root)
+    statuses = git_status_entries(root)
+    untracked = {path for code, path in statuses if code == "??"}
+    raw_ignored = _run_git(
+        root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", binary=True
+    )
+    if not isinstance(raw_ignored, bytes):
+        raw_ignored = raw_ignored.encode("utf-8")
+    ignored = {item.decode("utf-8", "surrogateescape") for item in raw_ignored.split(b"\0") if item}
+    candidates: set[str] = set(tracked) | untracked | ignored
+    try:
+        for current, directories, filenames in os.walk(root, followlinks=False):
+            base = Path(current)
+            directories[:] = [name for name in directories if name != ".git"]
+            for name in list(directories):
+                if (base / name).is_symlink():
+                    directories.remove(name)
+                    candidates.add((base / name).relative_to(root).as_posix())
+            for name in filenames:
+                candidates.add((base / name).relative_to(root).as_posix())
+    except OSError as exc:
+        raise IdentityError(f"cannot scan source tree: {exc}") from exc
+
+    entries: list[dict[str, Any]] = []
+    counts = {
+        "build_input": 0,
+        "non_build_input": 0,
+        "excluded": len(EXCLUSION_RULES),
+        "excluded_occurrences": 0,
+        "ignored_build_input": 0,
+    }
+    for relative in sorted(candidates):
+        path = root / relative
+        reason = _excluded_reason(relative)
+        if reason:
+            disposition = "excluded"
+        elif _is_build_input_path(relative):
+            disposition = "build_input"
+        else:
+            disposition = "non_build_input"
+        if relative in ignored and disposition != "excluded":
+            if relative in ignored and _is_build_input_path(relative):
+                disposition = "build_input"
+                counts["ignored_build_input"] += 1
+                reason = "ignored but under a build-input prefix; hashed in full"
+            else:
+                disposition = "excluded"
+                reason = "ignored file outside build-input scope"
+        entry: dict[str, Any] = {
+            "path": relative,
+            "disposition": disposition,
+            "reason": reason,
+        }
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise IdentityError(f"cannot inspect build input {path}: {exc}") from exc
+        mode = oct(stat.S_IMODE(info.st_mode))
+        if stat.S_ISLNK(info.st_mode):
+            digest, target, size = _symlink_target_hash(path, root)
+            entry.update(type="symlink", mode=mode, sha256=digest, symlink_target=target, size=size)
+        elif stat.S_ISREG(info.st_mode):
+            if disposition == "excluded":
+                entry.update(type="file", mode=mode, sha256="", size=info.st_size)
+            else:
+                digest, size = _secure_file_hash(path, root)
+                entry.update(type="file", mode=mode, sha256=digest, size=size)
+        else:
+            if disposition == "build_input":
+                raise IdentityError(f"special file cannot be a trusted build input: {path}")
+            entry.update(type="special", mode=mode, sha256="", size=info.st_size)
+            if not reason:
+                entry["reason"] = "special file outside build-input scope"
+                entry["disposition"] = "excluded"
+                disposition = "excluded"
+        if disposition == "excluded":
+            counts["excluded_occurrences"] += 1
+        else:
+            counts[disposition] += 1
+        entries.append(entry)
+
+    build_entries = [entry for entry in entries if entry["disposition"] == "build_input"]
+    other_entries = [entry for entry in entries if entry["disposition"] == "non_build_input"]
+    excluded_entries = [
+        {"path": entry["path"], "reason": entry.get("reason", "")}
+        for entry in entries
+        if entry["disposition"] == "excluded"
+    ]
+    build_hash = _canonical_digest(build_entries)
+    non_build_hash = _canonical_digest(other_entries)
+    excluded_hash = _canonical_digest(
+        [{"rule": rule, "reason": reason} for rule, reason in EXCLUSION_RULES]
+    )
+    stable_counts = {
+        key: value for key, value in counts.items() if key not in {"excluded_occurrences"}
+    }
+    digest = _canonical_digest(
+        {
+            "schema_version": INPUT_MANIFEST_SCHEMA_VERSION,
+            "build_inputs": build_hash,
+            "non_build_inputs": non_build_hash,
+            "exclusions": excluded_hash,
+            "counts": stable_counts,
+        }
+    )
+    return {
+        "schema_version": INPUT_MANIFEST_SCHEMA_VERSION,
+        "manifest_sha256": digest,
+        "build_input_hash": build_hash,
+        "non_build_input_hash": non_build_hash,
+        "excluded_hash": excluded_hash,
+        "counts": counts,
+        "entries": entries,
+        "excluded_audit": excluded_entries,
+    }
 
 
 def source_date_epoch(root: Path) -> int:
@@ -406,14 +667,10 @@ def freeze_identity(
     if source_dirty is True and build_type == "trusted" and not allow_dirty:
         raise DirtyWorkspaceError(dirty_files)
 
-    try:
-        snapshot = source_tree_snapshot(root)
-        tree_hash = str(snapshot["source_tree_hash"])
-    except IdentityError:
-        if build_type != "experimental":
-            raise
-        snapshot = {}
-        tree_hash = "UNAVAILABLE"
+    # An incomplete/unstable input manifest can never yield a trusted identity,
+    # even for an experimental build: fail closed on hashing and race errors.
+    snapshot = source_tree_snapshot(root)
+    tree_hash = str(snapshot["source_tree_hash"])
 
     env = ci_environment_from_env()
     if ci_environment:
@@ -439,6 +696,14 @@ def freeze_identity(
         "file_mode_hash": str(snapshot.get("file_mode_hash", "UNAVAILABLE")),
         "build_config_hash": build_config_hash(root),
         "source_date_epoch": source_date_epoch(root),
+        "input_manifest_schema": INPUT_MANIFEST_SCHEMA_VERSION,
+        "input_manifest_sha256": str(snapshot.get("input_manifest_sha256", "UNAVAILABLE")),
+        "input_manifest_build_files": _count(snapshot.get("input_manifest_build_files", 0)),
+        "input_manifest_non_build_files": _count(snapshot.get("input_manifest_non_build_files", 0)),
+        "input_manifest_excluded_files": _count(snapshot.get("input_manifest_excluded_files", 0)),
+        "input_manifest_ignored_build_files": _count(
+            snapshot.get("input_manifest_ignored_build_files", 0)
+        ),
         **env,
     }
     document["identity_sha256"] = _identity_digest(document)
@@ -448,12 +713,20 @@ def freeze_identity(
 def validate_identity(document: dict[str, Any]) -> list[str]:
     """Structural validation; returns a list of human-readable errors."""
     errors: list[str] = []
-    for key in REQUIRED_FIELDS:
+    # Legacy v2 documents remain readable, but verify_identity rejects them so
+    # they can never be upgraded to a trusted release identity.
+    legacy = document.get("schema_version") == 2
+    fields = (
+        tuple(key for key in REQUIRED_FIELDS if not key.startswith("input_manifest_"))
+        if legacy
+        else REQUIRED_FIELDS
+    )
+    for key in fields:
         if key not in document:
             errors.append(f"missing field: {key}")
     if errors:
         return errors
-    if document["schema_version"] != IDENTITY_SCHEMA_VERSION:
+    if document["schema_version"] not in (2, 3):
         errors.append(f"unsupported schema_version: {document['schema_version']!r}")
     if not isinstance(document["build_id"], str) or not BUILD_ID_RE.fullmatch(document["build_id"]):
         errors.append("invalid build_id")
@@ -487,6 +760,23 @@ def validate_identity(document: dict[str, Any]) -> list[str]:
     epoch = document["source_date_epoch"]
     if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
         errors.append("invalid source_date_epoch")
+    if not legacy:
+        if document.get("input_manifest_schema") != INPUT_MANIFEST_SCHEMA_VERSION:
+            errors.append("invalid input_manifest_schema")
+        manifest_hash = document.get("input_manifest_sha256")
+        if not isinstance(manifest_hash, str) or not (
+            re.fullmatch(r"[0-9a-f]{64}", manifest_hash) or manifest_hash == "UNAVAILABLE"
+        ):
+            errors.append("invalid input_manifest_sha256")
+        for key in (
+            "input_manifest_build_files",
+            "input_manifest_non_build_files",
+            "input_manifest_excluded_files",
+            "input_manifest_ignored_build_files",
+        ):
+            value = document.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                errors.append(f"invalid {key}")
     for key in (
         "ci_provider",
         "ci_workflow",
@@ -551,12 +841,25 @@ def verify_identity(
     records: list[dict[str, str]] = []
 
     errors = validate_identity(document)
+    schema_ok = (
+        not errors
+        and document.get("schema_version") == IDENTITY_SCHEMA_VERSION
+        and isinstance(document.get("input_manifest_sha256"), str)
+        and document.get("input_manifest_sha256") != "UNAVAILABLE"
+    )
     records.append(
         _record(
             "identity_schema",
-            PASS if not errors else FAIL,
-            "frozen identity structure and self-hash",
-            error="; ".join(errors),
+            PASS if schema_ok else FAIL,
+            "frozen identity structure, self-hash and complete input-manifest schema",
+            expected=f"schema {IDENTITY_SCHEMA_VERSION}",
+            actual=str(document.get("schema_version")),
+            error="; ".join(errors)
+            or (
+                "legacy identity lacks a complete build-input manifest and cannot be trusted"
+                if not schema_ok
+                else ""
+            ),
         )
     )
 
@@ -708,6 +1011,52 @@ def verify_identity(
                 actual=f"count={document.get('ignored_file_count')} at freeze",
             )
         )
+
+    # A complete input manifest is mandatory even for builds without a git
+    # tree; it is recomputed and compared independently of the tree hash.
+    try:
+        current_manifest = input_manifest(root)
+    except IdentityError as exc:
+        records.append(
+            _record(
+                "identity_input_manifest_available",
+                FAIL,
+                "complete build-input manifest could not be produced",
+                error=str(exc),
+            )
+        )
+    else:
+        expected_hash = document.get("input_manifest_sha256", "")
+        actual_hash = current_manifest["manifest_sha256"]
+        records.append(
+            _record(
+                "identity_input_manifest_hash",
+                PASS if expected_hash == actual_hash else FAIL,
+                "every classified build input matches the frozen full-content manifest",
+                expected=str(expected_hash),
+                actual=str(actual_hash),
+                error=""
+                if expected_hash == actual_hash
+                else "build inputs changed after the identity was frozen",
+            )
+        )
+        for key, field in (
+            ("input_manifest_build_files", "build_input"),
+            ("input_manifest_non_build_files", "non_build_input"),
+            ("input_manifest_excluded_files", "excluded"),
+            ("input_manifest_ignored_build_files", "ignored_build_input"),
+        ):
+            expected_count = document.get(key)
+            actual_count = current_manifest["counts"][field]
+            records.append(
+                _record(
+                    "identity_" + key,
+                    PASS if expected_count == actual_count else FAIL,
+                    f"input manifest classification count ({field}) unchanged",
+                    expected=str(expected_count),
+                    actual=str(actual_count),
+                )
+            )
 
     epoch = source_date_epoch(root)
     epoch_ok = epoch == document.get("source_date_epoch")

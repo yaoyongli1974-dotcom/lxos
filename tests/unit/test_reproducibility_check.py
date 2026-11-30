@@ -14,6 +14,7 @@ import build_execution_evidence as bee
 import reproducibility_check as rc
 
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "reproducibility_check.py"
+ATTESTATION_KEY = b"lxos-repro-trust-root-key-0123456789abcdef"
 
 KEY_FILES = {
     "live/boot/vmlinuz-6.1": "0" * 64,
@@ -62,6 +63,7 @@ def _write_artifacts(
     iso.write_bytes(b"ISO" + marker)
     tag = build_id or f"build-{uuid.uuid4().hex[:12]}"
     manifest_doc: dict[str, Any] = {
+        "build_id": tag,
         "package_count": 1,
         "packages": [{"package": "systemd", "version": package_version, "architecture": "amd64"}],
     }
@@ -111,8 +113,10 @@ def _write_artifacts(
         job_id=f"job-{ci_run}",
     )
     bee.finalize_execution_evidence(execution, log_path=log, iso_path=iso, manifest_path=manifest)
+    execution[bee.ATTESTATION_FIELD] = bee.sign_platform_attestation(execution, key=ATTESTATION_KEY)
     execution_path = tmp_path / "execution.json"
     bee.write_evidence(execution, execution_path)
+    (tmp_path / "trust-root.key").write_bytes(ATTESTATION_KEY)
     return iso, info_path, manifest, key_path, execution_path, log
 
 
@@ -126,6 +130,7 @@ def _compare(a: tuple, b: tuple, **overrides: Any) -> tuple[str, list]:
         "execution_b": overrides.pop("execution_b", bee.load_evidence(b[4])),
         "log_a": overrides.pop("log_a", a[5]),
         "log_b": overrides.pop("log_b", b[5]),
+        "attestation_key": overrides.pop("attestation_key", ATTESTATION_KEY),
     }
     iso_a = overrides.pop("iso_a", a[0])
     iso_b = overrides.pop("iso_b", b[0])
@@ -321,6 +326,8 @@ def test_cli_writes_verdict(tmp_path: Path) -> None:
             str(a[5]),
             "--log-b",
             str(b[5]),
+            "--attestation-key",
+            str(a[4].parent / "trust-root.key"),
             "--output",
             str(output),
         ],
@@ -330,3 +337,162 @@ def test_cli_writes_verdict(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(output.read_text())["verdict"] == rc.BYTE_REPRODUCIBLE
+
+
+def _independent_artifacts(tmp_path: Path) -> tuple[tuple, tuple]:
+    """Two builds with genuinely distinct execution identities and hosts."""
+    return (
+        _write_artifacts(tmp_path / "a", b"A", runner="runner-A", host="host-A", ci_run="101"),
+        _write_artifacts(tmp_path / "b", b"A", runner="runner-B", host="host-B", ci_run="102"),
+    )
+
+
+def test_distinct_executions_are_byte_reproducible(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    verdict, records = _compare(a, b)
+    assert verdict == rc.BYTE_REPRODUCIBLE
+    assert any(
+        rec.name == "independent_execution" and rec.detail == "independence=INDEPENDENCE_VERIFIED"
+        for rec in records
+    )
+
+
+def test_same_run_id_is_not_verified(tmp_path: Path) -> None:
+    a = _write_artifacts(tmp_path / "a", b"A", runner="runner-A", host="host-A", ci_run="777")
+    b = _write_artifacts(tmp_path / "b", b"A", runner="runner-B", host="host-B", ci_run="777")
+    verdict, records = _compare(a, b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(
+        rec.name == "independent_execution"
+        and rec.detail == "independence=INDEPENDENCE_NOT_VERIFIED"
+        for rec in records
+    )
+
+
+def test_no_attestation_trust_root_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    verdict, records = _compare(a, b, attestation_key=None)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(
+        rec.name == "independent_execution"
+        and rec.detail == "independence=INDEPENDENCE_NOT_VERIFIED"
+        for rec in records
+    )
+
+
+def test_forged_runner_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    execution_b = bee.load_evidence(b[4])
+    execution_b["runner_id"] = "forged-runner"
+    verdict, records = _compare(a, b, execution_b=execution_b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(
+        rec.name == "independent_execution" and rec.detail == "independence=INDEPENDENCE_FAILED"
+        for rec in records
+    )
+    assert any(
+        rec.name == "b_execution_platform_attestation" and rec.status == "FAIL" for rec in records
+    )
+
+
+def test_copied_log_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    (b[5]).write_bytes(a[5].read_bytes())
+    verdict, records = _compare(a, b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(rec.name == "b_execution_log_sha256" and rec.status == "FAIL" for rec in records)
+
+
+def test_reused_log_path_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    verdict, records = _compare(a, b, log_b=a[5])
+    assert verdict == rc.NOT_VERIFIED
+    assert any(rec.name == "two_independent_logs" and rec.status == "FAIL" for rec in records)
+
+
+def test_copied_manifest_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    b[2].write_bytes(a[2].read_bytes())
+    verdict, records = _compare(a, b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(
+        rec.name == "b_execution_manifest_sha256" and rec.status == "FAIL" for rec in records
+    )
+
+
+def test_copied_iso_with_stale_attestation_is_not_verified(tmp_path: Path) -> None:
+    a = _write_artifacts(tmp_path / "a", b"A", runner="runner-A", host="host-A", ci_run="101")
+    b = _write_artifacts(tmp_path / "b", b"B", runner="runner-B", host="host-B", ci_run="102")
+    b[0].write_bytes(a[0].read_bytes())
+    info_b = json.loads(b[1].read_text())
+    info_b["iso_sha256"] = hashlib.sha256(a[0].read_bytes()).hexdigest()
+    b[1].write_text(json.dumps(info_b), encoding="utf-8")
+    execution_b = bee.load_evidence(b[4])
+    bee.finalize_execution_evidence(execution_b, log_path=b[5], iso_path=b[0], manifest_path=b[2])
+    verdict, records = _compare(a, b, execution_b=execution_b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(
+        rec.name == "independent_execution" and rec.detail == "independence=INDEPENDENCE_FAILED"
+        for rec in records
+    )
+    assert any(
+        rec.name == "b_execution_platform_attestation" and rec.status == "FAIL" for rec in records
+    )
+
+
+def test_repeated_nonce_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    execution_b = bee.load_evidence(b[4])
+    execution_b["execution_nonce"] = bee.load_evidence(a[4])["execution_nonce"]
+    verdict, records = _compare(a, b, execution_b=execution_b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(rec.name == "independent_nonces" and rec.status == "FAIL" for rec in records)
+
+
+def test_wrong_execution_commit_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    execution_b = bee.load_evidence(b[4])
+    execution_b["source_commit"] = "f" * 40
+    verdict, records = _compare(a, b, execution_b=execution_b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(
+        rec.name == "b_execution_expected_commit" and rec.status == "FAIL" for rec in records
+    )
+
+
+def test_wrong_build_id_in_evidence_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    execution_b = bee.load_evidence(b[4])
+    execution_b["build_id"] = bee.load_evidence(a[4])["build_id"]
+    execution_b[bee.ATTESTATION_FIELD] = bee.sign_platform_attestation(
+        execution_b, key=ATTESTATION_KEY
+    )
+    verdict, records = _compare(a, b, execution_b=execution_b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(rec.name == "independent_build_ids" and rec.status == "FAIL" for rec in records)
+
+
+def test_cross_execution_log_mixing_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    info_b = json.loads(b[1].read_text())
+    b[5].write_text(
+        f"build id={info_b['build_id']}\nbuild id={json.loads(a[1].read_text())['build_id']}\n",
+        encoding="utf-8",
+    )
+    execution_b = bee.load_evidence(b[4])
+    bee.finalize_execution_evidence(execution_b, log_path=b[5], iso_path=b[0], manifest_path=b[2])
+    execution_b[bee.ATTESTATION_FIELD] = bee.sign_platform_attestation(
+        execution_b, key=ATTESTATION_KEY
+    )
+    verdict, records = _compare(a, b, execution_b=execution_b)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(rec.name == "b_log_b_isolation" and rec.status == "FAIL" for rec in records)
+
+
+def test_missing_execution_evidence_is_not_verified(tmp_path: Path) -> None:
+    a, b = _independent_artifacts(tmp_path)
+    verdict, records = _compare(a, b, execution_b=None)
+    assert verdict == rc.NOT_VERIFIED
+    assert any(
+        rec.name == "independent_execution" and rec.status == "NOT_VERIFIED" for rec in records
+    )

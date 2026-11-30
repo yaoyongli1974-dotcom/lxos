@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import build_identity
 from boot_status import FAIL, NOT_VERIFIED, PASS, Record
 from lxos_meta import ARCHITECTURE, DEBIAN_CODENAME, DEBIAN_RELEASE, repo_root
 
@@ -140,6 +141,7 @@ def capture_environment(
     *,
     epoch: int | None = None,
     environ: dict[str, str] | None = None,
+    identity_path: Path | None = None,
 ) -> dict[str, Any]:
     """Observe the live build environment; never fabricate unavailable values."""
     del root  # root is kept for CLI symmetry and future per-project configs
@@ -190,10 +192,18 @@ def capture_environment(
         "timezone": "observed" if timezone else "unavailable",
         "build_tool_versions": "observed",
     }
+    if identity_path is not None:
+        frozen = build_identity.load_identity(Path(identity_path))
+        document["build_id"] = frozen["build_id"]
+        document["source_commit"] = frozen["source_commit"]
+        document["identity_sha256"] = frozen["identity_sha256"]
+        document["input_manifest_sha256"] = frozen["input_manifest_sha256"]
+        for key in ("build_id", "source_commit", "identity_sha256", "input_manifest_sha256"):
+            document["provenance"][key] = "frozen_identity"
     return document
 
 
-def validate_environment(document: object) -> list[Record]:
+def validate_environment(document: object, identity: dict[str, Any] | None = None) -> list[Record]:
     """Fail-closed schema validation with explicit optional-component handling."""
     records: list[Record] = []
 
@@ -216,12 +226,12 @@ def validate_environment(document: object) -> list[Record]:
     )
     wrong: list[str] = []
     for key in REQUIRED_FIELDS:
-        expected = FIELD_TYPES[key]
+        expected_type = FIELD_TYPES[key]
         value = document.get(key)
-        if expected is int:
+        if expected_type is int:
             valid = isinstance(value, int) and not isinstance(value, bool) and value >= 0
         else:
-            valid = isinstance(value, expected) and bool(value)
+            valid = isinstance(value, expected_type) and bool(value)
         if not valid:
             wrong.append(f"{key}:{type(value).__name__}")
     add(
@@ -278,6 +288,27 @@ def validate_environment(document: object) -> list[Record]:
         else NOT_VERIFIED,
         "each required field declares observed/declared/unavailable origin",
     )
+    if identity is not None:
+        expected = str(identity.get("input_manifest_sha256", ""))
+        actual = (
+            str(document.get("input_manifest_sha256", "")) if isinstance(document, dict) else ""
+        )
+        if not SHA256_RE.fullmatch(expected) or not SHA256_RE.fullmatch(actual):
+            status = NOT_VERIFIED
+            detail = (
+                "no trustworthy input manifest hash on both sides "
+                f"(expected={expected or 'absent'}, actual={actual or 'absent'})"
+            )
+        elif expected == actual:
+            status = PASS
+            detail = "environment is bound to the frozen complete input manifest"
+        else:
+            status = FAIL
+            detail = (
+                "environment input manifest hash conflicts with frozen identity "
+                f"(expected={expected}, actual={actual})"
+            )
+        records.append(Record("environment_input_manifest", status, detail))
     return records
 
 
@@ -306,11 +337,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("action", choices=("capture", "verify"))
     parser.add_argument("--root", type=Path, default=None)
     parser.add_argument("--environment", type=Path, default=None)
+    parser.add_argument("--identity", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
     root = args.root or repo_root()
     if args.action == "capture":
-        document = capture_environment(root)
+        document = capture_environment(root, identity_path=args.identity)
         output = args.output or root / "build" / "release" / "build-environment.json"
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -322,7 +354,14 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"ERROR: cannot read environment {path}: {exc}", file=sys.stderr)
         return 1
-    records = validate_environment(document)
+    identity = None
+    if args.identity is not None:
+        try:
+            identity = build_identity.load_identity(args.identity)
+        except (OSError, ValueError, build_identity.IdentityError) as exc:
+            print(f"ERROR: cannot read identity {args.identity}: {exc}", file=sys.stderr)
+            return 1
+    records = validate_environment(document, identity=identity)
     failed = [rec.name for rec in records if rec.status == FAIL]
     print(
         json.dumps(

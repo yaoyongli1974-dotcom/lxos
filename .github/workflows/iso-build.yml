@@ -261,6 +261,8 @@ jobs:
 
       - name: Build ISO
         id: iso-build
+        env:
+          LXOS_ATTESTATION_KEY: ${{ secrets.LXOS_ATTESTATION_KEY }}
         run: |
           set +e
           python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
@@ -293,16 +295,24 @@ jobs:
             --details "ISO build execution rc=${rc}; artifact presence checked in later stage"
           if [ "$rc" -eq 0 ]; then
             ISO_NAME=$(python -c "from pathlib import Path; from lxos_meta import iso_filename; print(iso_filename(Path('.')))")
+            ATTEST_ARGS=""
+            if [ -n "${LXOS_ATTESTATION_KEY:-}" ]; then
+              printf '%s' "$LXOS_ATTESTATION_KEY" > build/test/reports/attestation.key
+              chmod 600 build/test/reports/attestation.key
+              ATTEST_ARGS="--attestation-key build/test/reports/attestation.key"
+            fi
             python tools/build_execution_evidence.py finalize \
               --evidence build/iso/execution-evidence.json \
               --log build/test/reports/iso-build.log \
               --iso "build/iso/$ISO_NAME" --manifest build/iso/package-manifest.json \
-              --output build/iso/execution-evidence.json
+              $ATTEST_ARGS --output build/iso/execution-evidence.json
+            finalize_rc=$?
+            if [ "$finalize_rc" -ne 0 ]; then rc=$finalize_rc; fi
             python tools/build_execution_evidence.py verify \
               --evidence build/iso/execution-evidence.json \
               --log build/test/reports/iso-build.log \
               --iso "build/iso/$ISO_NAME" --manifest build/iso/package-manifest.json \
-              --expected-commit "${{ github.sha }}"
+              $ATTEST_ARGS --expected-commit "${{ github.sha }}"
           fi
           exit "$rc"
 
@@ -524,6 +534,21 @@ jobs:
             --details "No provenance grade is upgraded; missing evidence stays NOT VERIFIED"
           exit "$rc"
 
+      - name: Recover interrupted CI states and verify evidence
+        id: ci-recovery
+        if: always()
+        run: |
+          set +e
+          python tools/ci_stage_status.py recover --dir "$CI_STATES_DIR" \
+            > build/test/reports/ci-recovery-report.json
+          recover_rc=$?
+          python tools/ci_stage_status.py verify-evidence --dir "$CI_STATES_DIR" \
+            > build/test/reports/ci-evidence-verification.json
+          verify_rc=$?
+          cat build/test/reports/ci-recovery-report.json
+          cat build/test/reports/ci-evidence-verification.json
+          if [ "$recover_rc" -ne 0 ] || [ "$verify_rc" -ne 0 ]; then exit 1; fi
+
       - name: Verify lifecycle state integrity
         id: stage-evidence
         if: always()
@@ -633,6 +658,52 @@ jobs:
             --details "Fail-closed checks across ISO, identity, manifest, reports and CI run"
           exit "$rc"
 
+      - name: Record honest independent-build verdict
+        id: reproducibility
+        if: always()
+        run: |
+          mkdir -p build/release
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          identity = json.loads(Path("build/iso/build-identity.json").read_text())
+          build_info = json.loads(Path("build/iso/build-info.json").read_text())
+          document = {
+              "schema_version": 2,
+              "verdict": "NOT_VERIFIED",
+              "overall": "NOT VERIFIED",
+              "reason": (
+                  "only one cloud build executed in this run; no second independent "
+                  "runner/attestation supplied, so reproducibility stays NOT VERIFIED"
+              ),
+              "commit": identity.get("source_commit", ""),
+              "build_id": identity.get("build_id", ""),
+              "source_tree_hash": identity.get("source_tree_hash", ""),
+              "build_config_hash": identity.get("build_config_hash", ""),
+              "identity_sha256": identity.get("identity_sha256", ""),
+              "iso_sha256": build_info.get("iso_sha256", ""),
+              "manifest_sha256": build_info.get("manifest_sha256", ""),
+              "checks": [
+                  {
+                      "name": "independent_execution",
+                      "detail": "independence=INDEPENDENCE_NOT_VERIFIED",
+                  },
+                  {
+                      "name": "two_independent_builds",
+                      "detail": "one cloud build in this run; no second runner evidence",
+                  },
+              ],
+          }
+          payload = {k: v for k, v in document.items() if k != "report_sha256"}
+          document["report_sha256"] = hashlib.sha256(
+              json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+          ).hexdigest()
+          Path("build/release/reproducibility.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
+          PY
+          cat build/release/reproducibility.json
+
       - name: Upload validated build artifacts
         if: ${{ steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' && steps.artifact-binding.outcome == 'success' }}
         uses: actions/upload-artifact@v4
@@ -656,6 +727,8 @@ jobs:
             build/test/reports/stage-*.json
             build/test/reports/states/*.json
             build/test/reports/ci-stage-state-report.json
+            build/test/reports/ci-recovery-report.json
+            build/test/reports/ci-evidence-verification.json
             build/test/reports/ci-acceptance-summary.json
             build/release/build-environment.json
             build/release/reproducibility.json
