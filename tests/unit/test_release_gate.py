@@ -16,12 +16,14 @@ import release_gate as rg
 
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "release_gate.py"
 TEST_KEY = b"lxos-009-trust-root-key-for-unit-tests-0123456789"
+ISO_BYTES = b"LXOS-010-ISO-FOR-GATE-TESTS"
+ISO_SHA = hashlib.sha256(ISO_BYTES).hexdigest()
 BASE_IDENTITY: dict[str, str] = {
     "commit": "a" * 40,
     "build_id": "ci-release-gate-test",
     "source_tree_hash": "b" * 64,
     "build_config_hash": "c" * 64,
-    "iso_sha256": "d" * 64,
+    "iso_sha256": ISO_SHA,
     "manifest_sha256": "e" * 64,
     "identity_sha256": "f" * 64,
     "ci_run_id": "12345",
@@ -138,13 +140,22 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
         path = evidence / f"{name}.json"
         _write(path, document)
         paths[name] = path
+    iso = evidence / "live.iso"
+    iso.write_bytes(ISO_BYTES)
+    paths["iso"] = iso
     return root, paths
 
 
 def _evaluate(
     root: Path, paths: dict[str, Path], *, key: bytes | None = TEST_KEY
 ) -> dict[str, Any]:
-    return rg.evaluate_gate(root, paths=paths, attestation_key=key)  # type: ignore[arg-type]
+    return rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=key,
+        expected_commit=BASE_IDENTITY["commit"],
+        expected_workflow=BASE_IDENTITY["workflow"],
+    )
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -309,6 +320,10 @@ def test_report_hash_and_cli(tmp_path: Path) -> None:
             str(root),
             "--attestation-key",
             str(key_file),
+            "--expected-commit",
+            BASE_IDENTITY["commit"],
+            "--expected-workflow",
+            BASE_IDENTITY["workflow"],
             "--output",
             str(root / "gate.json"),
             *[
@@ -333,6 +348,56 @@ def test_no_fake_pass_when_identity_missing(tmp_path: Path) -> None:
     assert not any(
         c["status"] == "PASS" for c in result["checks"] if c["check_id"] == "release.identity"
     )
+
+
+def test_expected_commit_mismatch_blocks_release(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    result = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit="b" * 40,
+        expected_workflow=BASE_IDENTITY["workflow"],
+    )
+    assert result["overall"] == rg.RELEASE_BLOCKED
+    assert "release.expected_commit" in result["blocked_checks"]
+
+
+def test_expected_workflow_mismatch_blocks_release(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    result = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit=BASE_IDENTITY["commit"],
+        expected_workflow="untrusted-workflow",
+    )
+    assert result["overall"] == rg.RELEASE_BLOCKED
+    assert "release.expected_workflow" in result["blocked_checks"]
+
+
+def test_iso_hash_recomputed_from_real_bytes(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    paths["iso"].write_bytes(b"tampered ISO")
+    result = _evaluate(root, paths)
+    assert result["overall"] == rg.RELEASE_BLOCKED
+    assert "release.iso_hash" in result["blocked_checks"]
+
+
+def test_missing_expected_context_stays_not_verified(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    result = rg.evaluate_gate(root, paths=paths, attestation_key=TEST_KEY)  # type: ignore[arg-type]
+    assert result["overall"] == rg.RELEASE_NOT_VERIFIED
+    assert "release.expected_commit" in result["unverified_checks"]
+    assert "release.expected_workflow" in result["unverified_checks"]
+
+
+def test_trust_boundaries_are_explicit(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    report = _evaluate(root, paths)
+    boundaries = report["trust_boundaries"]
+    assert set(boundaries) == {"build_signing", "independent_verification", "release_authorization"}
+    assert "LXOS_ATTESTATION_VERIFY_KEY" in boundaries["independent_verification"]["key"]
 
 
 # --- LXOS-009 TASK-2/TASK-3: hard blocking and trust-root isolation ---

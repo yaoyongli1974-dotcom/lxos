@@ -658,3 +658,12 @@ def test_cli_finalize_and_verify_with_attestation(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "PASS execution evidence" in result.stdout
+
+
+def test_trust_boundaries_are_explicit_and_isolated() -> None:
+    boundaries = bee.TRUST_BOUNDARIES
+    assert set(boundaries) == {"build_signing", "independent_verification", "release_authorization"}
+    assert "LXOS_ATTESTATION_KEY" in boundaries["build_signing"]["key"]
+    assert "LXOS_ATTESTATION_VERIFY_KEY" in boundaries["independent_verification"]["key"]
+    assert "Environment" in boundaries["release_authorization"]["key"]
+    assert all("does_not_prove" in boundary for boundary in boundaries.values())

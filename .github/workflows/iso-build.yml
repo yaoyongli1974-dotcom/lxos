@@ -113,11 +113,28 @@ jobs:
             --details "Static check only; it does not prove real live-build configuration"
           exit "$rc"
 
+      - name: Scan static evidence for secrets
+        id: static-secret-scan
+        env:
+          LXOS_ATTESTATION_KEY: ${{ secrets.LXOS_ATTESTATION_KEY }}
+        run: |
+          python tools/artifact_secret_scan.py --root . \
+            --path build/test/reports \
+            --output build/test/reports/upload-scan-static.json \
+            --secret-env LXOS_ATTESTATION_KEY
+
       - name: Upload static stage evidence
+        if: ${{ steps.static-secret-scan.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: lxos-stage-static-${{ github.run_id }}
-          path: build/test/reports/stage-*.json
+          path: |
+            build/test/reports/stage-*.json
+            build/test/reports/upload-scan-static.json
+            !**/*.key
+            !**/attestation*
+            !**/.env*
+            !**/secret*
           if-no-files-found: error
 
   build-iso:
@@ -743,13 +760,13 @@ jobs:
             --path build/iso \
             --path build/test/reports \
             --path build/release \
-            --output build/test/reports/artifact-secret-scan.json
+            --output build/test/reports/upload-scan-build.json
 
-      - name: Upload validated build artifacts
+      - name: Stage validated build evidence for release gate
         if: ${{ steps.secret-scan.outcome == 'success' && steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' && steps.artifact-binding.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: lxos-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          name: lxos-evidence-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-r${{ github.run_id }}-a${{ github.run_attempt }}
           path: |
             build/iso/*.iso
             build/iso/*.sha256
@@ -772,7 +789,7 @@ jobs:
             build/test/reports/ci-evidence-verification.json
             build/test/reports/ci-acceptance-summary.json
             build/test/reports/execution-verification.json
-            build/test/reports/artifact-secret-scan.json
+            build/test/reports/upload-scan-build.json
             build/release/build-environment.json
             build/release/reproducibility.json
             build/test/reports/qemu-*.log
@@ -798,10 +815,16 @@ jobs:
           if-no-files-found: ignore
 
   release-gate:
-    name: Unified release gate (evidence only)
+    name: Unified release gate (protected environment)
     needs: build-iso
     if: always()
     runs-on: ubuntu-24.04
+    # The verification secret and release authorization are only available in
+    # this protected environment.  Repository admins must configure required
+    # reviewers and a deployment branch policy; ordinary build branches cannot
+    # read the key by editing this workflow alone.
+    environment:
+      name: lxos-release-gate
     permissions:
       contents: read
     steps:
@@ -819,16 +842,16 @@ jobs:
           VERSION=$(cat VERSION)
           SHORT="${GITHUB_SHA:0:8}"
           DATE=$(date -u +%Y%m%d)
-          NAME="lxos-${VERSION}-amd64-${SHORT}-${DATE}-r${{ github.run_id }}-a${{ github.run_attempt }}"
+          NAME="lxos-evidence-${VERSION}-amd64-${SHORT}-${DATE}-r${{ github.run_id }}-a${{ github.run_attempt }}"
           echo "Downloading artifact $NAME"
           gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" \
             --name "$NAME" --dir downloaded
       - name: Evaluate unified release gate
-        continue-on-error: true
+        id: release-gate
         env:
           LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           umask 077
           VERIFY_KEY_FILE="$RUNNER_TEMP/lxos-attestation-verify.key"
           trap 'rm -f "$VERIFY_KEY_FILE"' EXIT INT TERM HUP
@@ -840,17 +863,59 @@ jobs:
             chmod 600 "$VERIFY_KEY_FILE"
             GATE_ARGS="--attestation-key $VERIFY_KEY_FILE"
           fi
+          ISO_NAME="lxos-$(cat VERSION)-amd64.iso"
           python tools/release_gate.py --root . $GATE_ARGS \
-            --output build/release/release-gate.json || true
+            --expected-commit "${{ github.sha }}" \
+            --expected-workflow "${{ github.workflow }}" \
+            --iso "build/iso/$ISO_NAME" \
+            --output build/release/release-gate.json
+          gate_rc=$?
           cat build/release/release-gate.json
-          if ! grep -q '"overall": "RELEASE_READY"' build/release/release-gate.json; then
-            echo "::warning::Release gate is not RELEASE_READY; see the uploaded report."
-          fi
-      - name: Upload release gate report
+          exit "$gate_rc"
+      - name: Scan release gate evidence for secrets
+        id: release-secret-scan
         if: always()
+        env:
+          LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
+        run: |
+          python tools/artifact_secret_scan.py --root . \
+            --path build/iso --path build/test/reports --path build/release \
+            --output build/test/reports/upload-scan-release.json \
+            --secret-env LXOS_ATTESTATION_VERIFY_KEY
+
+      - name: Upload release gate report
+        if: ${{ always() && steps.release-secret-scan.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: lxos-release-gate-${{ github.run_id }}-a${{ github.run_attempt }}
-          path: build/release/release-gate.json
+          path: |
+            build/release/release-gate.json
+            build/test/reports/upload-scan-release.json
+            !**/*.key
+            !**/attestation*
+            !**/.env*
+            !**/secret*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload final validated ISO (gate RELEASE_READY only)
+        if: ${{ success() && steps.release-gate.outcome == 'success' && steps.release-secret-scan.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lxos-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            build/iso/*.iso
+            build/iso/*.sha256
+            build/iso/build-info.json
+            build/iso/package-manifest.json
+            build/iso/validation-report.json
+            build/iso/build-identity.json
+            build/iso/execution-evidence.json
+            build/iso/artifact-binding.json
+            build/release/release-gate.json
+            !**/*.key
+            !**/attestation*
+            !**/.env*
+            !**/secret*
           if-no-files-found: error
           retention-days: 30

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import build_execution_evidence as bee
+import lxos_meta
 
 RELEASE_READY = "RELEASE_READY"
 RELEASE_BLOCKED = "RELEASE_BLOCKED"
@@ -129,6 +130,16 @@ def _load(path: Path | None) -> dict[str, Any]:
     return document if isinstance(document, dict) else {}
 
 
+def _file_sha256(path: Path | None) -> str:
+    if path is None or not path.is_file():
+        return ""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _git_dirty(root: Path) -> str:
     try:
         proc = subprocess.run(
@@ -195,6 +206,8 @@ def evaluate_gate(
     paths: dict[str, Path | None],
     attestation_key: bytes | None = None,
     attestation_key_problem: str | None = None,
+    expected_commit: str | None = None,
+    expected_workflow: str | None = None,
 ) -> dict[str, Any]:
     """Combine evidence into one fail-closed release decision."""
     root = Path(root)
@@ -600,7 +613,125 @@ def evaluate_gate(
                 "declared report hash reproduces from report content",
             )
 
-    # 9. Repository must be committed and clean when the gate is evaluated.
+    # 9. The verification workflow must check the very commit/workflow/ISO it
+    # is releasing; an unbound gate cannot be trusted even if reports agree.
+    anchor_commit = anchor.get("commit", "")
+    if not expected_commit:
+        add(
+            "expected_commit",
+            "Expected commit binding",
+            NOT_VERIFIED,
+            "release gate was not told which commit is being released",
+            "explicit github.sha",
+            "absent",
+        )
+    elif not anchor_commit:
+        add(
+            "expected_commit",
+            "Expected commit binding",
+            NOT_VERIFIED,
+            "no commit in the frozen evidence anchor",
+            expected_commit,
+            "absent",
+        )
+    elif anchor_commit != expected_commit:
+        add(
+            "expected_commit",
+            "Expected commit binding",
+            FAIL,
+            "evidence belongs to a different commit than the verification workflow",
+            expected_commit,
+            anchor_commit,
+        )
+    else:
+        add(
+            "expected_commit",
+            "Expected commit binding",
+            PASS,
+            "evidence is bound to the workflow's exact commit",
+            expected_commit,
+            anchor_commit,
+        )
+
+    anchor_workflow = anchor.get("workflow", "")
+    if not expected_workflow:
+        add(
+            "expected_workflow",
+            "Expected workflow binding",
+            NOT_VERIFIED,
+            "release gate was not told which workflow is verifying",
+            "explicit github.workflow",
+            "absent",
+        )
+    elif not anchor_workflow:
+        add(
+            "expected_workflow",
+            "Expected workflow binding",
+            NOT_VERIFIED,
+            "no workflow identity in the frozen evidence anchor",
+            expected_workflow,
+            "absent",
+        )
+    elif anchor_workflow != expected_workflow:
+        add(
+            "expected_workflow",
+            "Expected workflow binding",
+            FAIL,
+            "evidence workflow identity disagrees with the verification workflow",
+            expected_workflow,
+            anchor_workflow,
+        )
+    else:
+        add(
+            "expected_workflow",
+            "Expected workflow binding",
+            PASS,
+            "evidence is bound to the verification workflow identity",
+            expected_workflow,
+            anchor_workflow,
+        )
+
+    iso_path = paths.get("iso")
+    actual_iso_hash = _file_sha256(iso_path)
+    expected_iso_hash = anchor.get("iso_sha256", "")
+    if not iso_path or not actual_iso_hash:
+        add(
+            "iso_hash",
+            "Released ISO hash",
+            NOT_VERIFIED,
+            "the ISO to be released was not supplied to the gate",
+            expected_iso_hash or "frozen ISO SHA256",
+            "absent",
+        )
+    elif not expected_iso_hash:
+        add(
+            "iso_hash",
+            "Released ISO hash",
+            NOT_VERIFIED,
+            "no ISO hash in the frozen evidence anchor",
+            "frozen ISO SHA256",
+            "absent",
+        )
+    elif actual_iso_hash != expected_iso_hash:
+        add(
+            "iso_hash",
+            "Released ISO hash",
+            FAIL,
+            "the ISO bytes differ from the hash bound in the evidence",
+            expected_iso_hash,
+            actual_iso_hash,
+        )
+    else:
+        add(
+            "iso_hash",
+            "Released ISO hash",
+            PASS,
+            "recomputed ISO SHA256 matches the frozen evidence anchor",
+            expected_iso_hash,
+            actual_iso_hash,
+        )
+
+    # 10. Repository must be committed and clean when the gate is evaluated.
     dirty = _git_dirty(root)
     if dirty == "clean":
         add("worktree", "Committed working tree", PASS, "no uncommitted source changes")
@@ -626,6 +757,9 @@ def evaluate_gate(
         "purpose": "unified release decision from existing evidence; never fabricates PASS",
         "identity_anchor": anchor,
         "attestation_scope": bee.ATTESTATION_SCOPE,
+        "trust_boundaries": bee.TRUST_BOUNDARIES,
+        "expected_commit": expected_commit or "",
+        "expected_workflow": expected_workflow or "",
         "checks": [check.as_dict() for check in checks],
         "blocked_checks": [c.check_id for c in checks if c.status == FAIL],
         "unverified_checks": [c.check_id for c in checks if c.status == NOT_VERIFIED],
@@ -647,6 +781,22 @@ def main(argv: list[str] | None = None) -> int:
         )
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument(
+        "--iso",
+        type=Path,
+        default=None,
+        help="ISO to be released; its SHA256 is recomputed by the gate",
+    )
+    parser.add_argument(
+        "--expected-commit",
+        default=None,
+        help="exact github.sha the verification workflow is releasing",
+    )
+    parser.add_argument(
+        "--expected-workflow",
+        default=None,
+        help="exact github.workflow identity of the verification workflow",
+    )
+    parser.add_argument(
         "--attestation-key",
         type=Path,
         default=None,
@@ -655,9 +805,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
     paths: dict[str, Path | None] = {key: getattr(args, key) for key in EVIDENCE_DEFAULTS}
-    for key, path in paths.items():
-        if path is None and (root / EVIDENCE_DEFAULTS[key]).is_file():
+    paths["iso"] = args.iso
+    for key in EVIDENCE_DEFAULTS:
+        if paths[key] is None and (root / EVIDENCE_DEFAULTS[key]).is_file():
             paths[key] = root / EVIDENCE_DEFAULTS[key]
+    if paths["iso"] is None:
+        default_iso = root / "build" / "iso" / lxos_meta.iso_filename(root)
+        if default_iso.is_file():
+            paths["iso"] = default_iso
     attestation_key: bytes | None = None
     attestation_key_problem: str | None = None
     if args.attestation_key:
@@ -671,6 +826,8 @@ def main(argv: list[str] | None = None) -> int:
         paths=paths,
         attestation_key=attestation_key,
         attestation_key_problem=attestation_key_problem,
+        expected_commit=args.expected_commit,
+        expected_workflow=args.expected_workflow,
     )
     output = args.output or root / "build" / "release" / "release-gate.json"
     output.parent.mkdir(parents=True, exist_ok=True)

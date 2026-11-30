@@ -86,6 +86,27 @@ ATTESTATION_SCOPE = {
     ],
 }
 
+# LXOS-010: three distinct trust boundaries must never be collapsed into one
+# job or one key.  They are declared here so every report states the limits of
+# what its cryptography proves.
+TRUST_BOUNDARIES = {
+    "build_signing": {
+        "key": "LXOS_ATTESTATION_KEY (build job only)",
+        "proves": "the build job bound the signed identity and artifact hashes together",
+        "does_not_prove": "the build is trustworthy or the verification key was unavailable",
+    },
+    "independent_verification": {
+        "key": "LXOS_ATTESTATION_VERIFY_KEY (protected release-gate environment only)",
+        "proves": "an independent step verified the signed claims against a separate trust root",
+        "does_not_prove": "the release is authorized or the build host was uncompromised",
+    },
+    "release_authorization": {
+        "key": "GitHub Environment protection (required reviewers and branch policy)",
+        "proves": "the release gate outcome was produced under protected approval policy",
+        "does_not_prove": "the ISO is reproducible, free of CVEs, or approved outside GitHub",
+    },
+}
+
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BUILD_ID_RE = build_identity.BUILD_ID_RE
 FULL_SHA_RE = build_identity.FULL_SHA_RE
@@ -597,6 +618,7 @@ def build_verification_report(
         "attestation_status": attestation_status,
         "attestation_detail": attestation_detail,
         "attestation_scope": ATTESTATION_SCOPE,
+        "trust_boundaries": TRUST_BOUNDARIES,
         "finalize_rc": finalize_rc,
         "verify_rc": verify_rc,
         "overall": overall,
