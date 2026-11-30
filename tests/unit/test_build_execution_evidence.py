@@ -226,6 +226,168 @@ def test_report_never_contains_secrets(tmp_path: Path) -> None:
     assert "secret" not in dumped.lower()
 
 
+def test_verification_failure_classification_is_ordered() -> None:
+    records = [bee.Record("execution_iso_exists", bee.FAIL, "iso missing")]
+    assert (
+        bee.classify_verification_failure(records, finalize_rc=9)[0] == bee.FAILURE_BUILD_FINALIZE
+    )
+    assert bee.classify_verification_failure(records)[0] == bee.FAILURE_EVIDENCE_MISSING
+    assert (
+        bee.classify_verification_failure(
+            [bee.Record("execution_iso_sha256", bee.FAIL, "bad hash")]
+        )[0]
+        == bee.FAILURE_HASH_MISMATCH
+    )
+    assert (
+        bee.classify_verification_failure([], attestation_status=bee.FAIL)[0]
+        == bee.FAILURE_SIGNATURE_INVALID
+    )
+    assert (
+        bee.classify_verification_failure([], attestation_status=bee.NOT_VERIFIED)[0]
+        == bee.FAILURE_ATTESTATION_KEY_MISSING
+    )
+    assert bee.classify_verification_failure([], attestation_status=bee.PASS)[0] == ""
+
+
+def test_verification_report_records_real_exit_codes(tmp_path: Path) -> None:
+    doc, path, iso, manifest, log = _execution(
+        tmp_path, "build-verify01", runner="r1", host="h1", run_id="10"
+    )
+    records = bee.verify_evidence(doc, log_path=log, iso_path=iso, manifest_path=manifest)
+    report = bee.build_verification_report(
+        doc,
+        records,
+        finalize_rc=3,
+        verify_rc=1,
+        attestation_status=bee.PASS,
+        attestation_detail="verified",
+    )
+    assert report["overall"] == "FAIL"
+    assert report["finalize_rc"] == 3
+    assert report["verify_rc"] == 1
+    assert report["failure_code"] == bee.FAILURE_BUILD_FINALIZE
+    assert report["attestation_scope"]["does_not_prove"]
+    assert len(report["report_sha256"]) == 64
+
+
+def test_cli_verify_writes_report_and_propagates_finalize_failure(tmp_path: Path) -> None:
+    doc, path, iso, manifest, log = _execution(
+        tmp_path, "build-verify02", runner="r1", host="h1", run_id="10"
+    )
+    report_path = tmp_path / "execution-verification.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "verify",
+            "--evidence",
+            str(path),
+            "--log",
+            str(log),
+            "--iso",
+            str(iso),
+            "--manifest",
+            str(manifest),
+            "--finalize-rc",
+            "7",
+            "--report",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    report = json.loads(report_path.read_text())
+    assert report["overall"] == "FAIL"
+    assert report["finalize_rc"] == 7
+    assert report["failure_code"] == bee.FAILURE_BUILD_FINALIZE
+
+
+def test_cli_missing_artifact_is_classified(tmp_path: Path) -> None:
+    doc, path, iso, manifest, log = _execution(
+        tmp_path, "build-verify03", runner="r1", host="h1", run_id="10"
+    )
+    report_path = tmp_path / "missing-iso-verification.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "verify",
+            "--evidence",
+            str(path),
+            "--log",
+            str(log),
+            "--iso",
+            str(tmp_path / "absent.iso"),
+            "--manifest",
+            str(manifest),
+            "--report",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    report = json.loads(report_path.read_text())
+    assert report["failure_code"] == bee.FAILURE_EVIDENCE_MISSING
+    assert report["overall"] == "FAIL"
+
+
+def test_cli_commit_mismatch_is_classified(tmp_path: Path) -> None:
+    doc, path, iso, manifest, log = _execution(
+        tmp_path, "build-verify04", runner="r1", host="h1", run_id="10"
+    )
+    report_path = tmp_path / "commit-verification.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "verify",
+            "--evidence",
+            str(path),
+            "--log",
+            str(log),
+            "--iso",
+            str(iso),
+            "--manifest",
+            str(manifest),
+            "--expected-commit",
+            "f" * 40,
+            "--report",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    report = json.loads(report_path.read_text())
+    assert report["failure_code"] == bee.FAILURE_COMMIT_MISMATCH
+
+
+def test_cli_unreadable_evidence_writes_failure_report(tmp_path: Path) -> None:
+    report_path = tmp_path / "unreadable-verification.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "verify",
+            "--evidence",
+            str(tmp_path / "absent.json"),
+            "--report",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    report = json.loads(report_path.read_text())
+    assert report["failure_code"] == bee.FAILURE_EVIDENCE_MISSING
+
+
 def test_no_attestation_capability_never_verifies(tmp_path: Path) -> None:
     a = _execution(
         tmp_path / "a",

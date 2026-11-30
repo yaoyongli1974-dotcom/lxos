@@ -13,9 +13,12 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import build_execution_evidence as bee
 
 RELEASE_READY = "RELEASE_READY"
 RELEASE_BLOCKED = "RELEASE_BLOCKED"
@@ -74,6 +77,7 @@ REQUIRED_BY_LABEL: dict[str, tuple[str, ...]] = {
     + ("manifest_sha256", "source_tree_hash", "build_config_hash", "identity_sha256"),
     "manifest": CLASSIC_LINK_FIELDS + ("manifest_sha256",),
     "execution": CLASSIC_LINK_FIELDS + ("source_tree_hash", "build_config_hash"),
+    "execution_verification": CLASSIC_LINK_FIELDS,
 }
 
 EVIDENCE_DEFAULTS = {
@@ -89,6 +93,7 @@ EVIDENCE_DEFAULTS = {
     "manifest": "build/iso/package-manifest.json",
     "ci_metadata": "build/iso/ci-metadata.json",
     "execution": "build/iso/execution-evidence.json",
+    "execution_verification": "build/test/reports/execution-verification.json",
 }
 
 
@@ -184,7 +189,13 @@ def _extract_identity(document: dict[str, Any]) -> dict[str, list[str]]:
     return {field: sorted(values) for field, values in found.items() if values}
 
 
-def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any]:
+def evaluate_gate(
+    root: Path,
+    *,
+    paths: dict[str, Path | None],
+    attestation_key: bytes | None = None,
+    attestation_key_problem: str | None = None,
+) -> dict[str, Any]:
     """Combine evidence into one fail-closed release decision."""
     root = Path(root)
     checks: list[GateCheck] = []
@@ -399,7 +410,98 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
             independence or "absent",
         )
 
-    # 6. Cross-evidence identity consistency.  The frozen identity is the
+    # 6. LXOS-009: independent HMAC verification and real exit codes.  The
+    # build job's self-reported attestation is never enough; the gate re-verifies
+    # with its own protected key and refuses to accept failed finalize/verify.
+    verification = docs.get("execution_verification") or {}
+    verification_status = _normalize_status(verification.get("overall"))
+    finalize_rc = verification.get("finalize_rc")
+    verify_rc = verification.get("verify_rc")
+    if not verification:
+        add(
+            "execution_verification",
+            "Execution finalize/verify result",
+            NOT_VERIFIED,
+            "no execution verification report; exit codes are unknown",
+            "finalize_rc=0/verify_rc=0",
+            "absent",
+        )
+    elif (
+        verification_status == PASS
+        and finalize_rc == 0
+        and verify_rc == 0
+        and str(verification.get("failure_code") or "") in {"", bee.FAILURE_ATTESTATION_KEY_MISSING}
+    ):
+        add(
+            "execution_verification",
+            "Execution finalize/verify result",
+            PASS,
+            "finalize and verify both exited 0 with no hard failure"
+            + (
+                "; trust key absent (covered by release.attestation)"
+                if verification.get("failure_code")
+                else ""
+            ),
+        )
+    else:
+        add(
+            "execution_verification",
+            "Execution finalize/verify result",
+            FAIL,
+            "execution finalize/verify failed or reported a classified failure",
+            "finalize_rc=0/verify_rc=0/PASS",
+            f"finalize_rc={finalize_rc!r} verify_rc={verify_rc!r} "
+            f"code={verification.get('failure_code')!r} status={verification.get('overall')!r}",
+        )
+
+    if attestation_key_problem:
+        add(
+            "attestation_key",
+            "Independent verification key",
+            FAIL,
+            "supplied verification key is unreadable or invalid",
+            "readable protected key",
+            attestation_key_problem,
+        )
+    elif not attestation_key:
+        add(
+            "attestation",
+            "Independent HMAC verification",
+            NOT_VERIFIED,
+            "release gate has no independent verification key; HMAC trust stays NOT VERIFIED",
+            "verified attestation",
+            "no key",
+        )
+    else:
+        execution_doc = docs.get("execution") or {}
+        att_status, att_detail = bee.attestation_status(execution_doc, key=attestation_key)
+        if att_status == PASS:
+            add(
+                "attestation",
+                "Independent HMAC verification",
+                PASS,
+                "attestation re-verified by release gate with its own protected key",
+            )
+        elif att_status == FAIL:
+            add(
+                "attestation",
+                "Independent HMAC verification",
+                FAIL,
+                f"attestation failed independent verification: {att_detail}",
+                "verified attestation",
+                "invalid key or forged claims",
+            )
+        else:
+            add(
+                "attestation",
+                "Independent HMAC verification",
+                NOT_VERIFIED,
+                f"no verifiable attestation: {att_detail}",
+                "verified attestation",
+                att_status,
+            )
+
+    # 7. Cross-evidence identity consistency.  The frozen identity is the
     # preferred anchor for each field; missing fields stay NOT VERIFIED.
     anchor: dict[str, str] = {}
     for field in KEY_FIELDS:
@@ -467,7 +569,7 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
                     declared[0],
                 )
 
-    # 7. Evidence hash integrity: a declared report hash must reproduce.
+    # 8. Evidence hash integrity: a declared report hash must reproduce.
     for label, doc in docs.items():
         if not doc:
             continue
@@ -498,7 +600,7 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
                 "declared report hash reproduces from report content",
             )
 
-    # 8. Repository must be committed and clean when the gate is evaluated.
+    # 9. Repository must be committed and clean when the gate is evaluated.
     dirty = _git_dirty(root)
     if dirty == "clean":
         add("worktree", "Committed working tree", PASS, "no uncommitted source changes")
@@ -523,6 +625,7 @@ def evaluate_gate(root: Path, *, paths: dict[str, Path | None]) -> dict[str, Any
         "schema_version": 2,
         "purpose": "unified release decision from existing evidence; never fabricates PASS",
         "identity_anchor": anchor,
+        "attestation_scope": bee.ATTESTATION_SCOPE,
         "checks": [check.as_dict() for check in checks],
         "blocked_checks": [c.check_id for c in checks if c.status == FAIL],
         "unverified_checks": [c.check_id for c in checks if c.status == NOT_VERIFIED],
@@ -543,13 +646,32 @@ def main(argv: list[str] | None = None) -> int:
             help=f"default: {help_text}",
         )
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--attestation-key",
+        type=Path,
+        default=None,
+        help="independent verification key supplied only to the release-gate job",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
     paths: dict[str, Path | None] = {key: getattr(args, key) for key in EVIDENCE_DEFAULTS}
     for key, path in paths.items():
         if path is None and (root / EVIDENCE_DEFAULTS[key]).is_file():
             paths[key] = root / EVIDENCE_DEFAULTS[key]
-    report = evaluate_gate(root, paths=paths)
+    attestation_key: bytes | None = None
+    attestation_key_problem: str | None = None
+    if args.attestation_key:
+        try:
+            attestation_key = bee.load_attestation_key(args.attestation_key)
+        except (OSError, ValueError) as exc:
+            attestation_key_problem = f"{type(exc).__name__}: {exc}"
+            print(f"ERROR: verification key unavailable: {exc}", file=sys.stderr)
+    report = evaluate_gate(
+        root,
+        paths=paths,
+        attestation_key=attestation_key,
+        attestation_key_problem=attestation_key_problem,
+    )
     output = args.output or root / "build" / "release" / "release-gate.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

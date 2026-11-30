@@ -11,9 +11,11 @@ from typing import Any
 
 import pytest
 
+import build_execution_evidence as bee
 import release_gate as rg
 
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "release_gate.py"
+TEST_KEY = b"lxos-009-trust-root-key-for-unit-tests-0123456789"
 BASE_IDENTITY: dict[str, str] = {
     "commit": "a" * 40,
     "build_id": "ci-release-gate-test",
@@ -42,6 +44,37 @@ def _hash(document: dict[str, Any]) -> str:
 def _write(path: Path, document: dict[str, Any]) -> None:
     document["report_sha256"] = _hash(document)
     path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def _execution_doc() -> dict[str, Any]:
+    document = bee.new_execution_evidence(
+        build_id=BASE_IDENTITY["build_id"],
+        source_commit=BASE_IDENTITY["commit"],
+        source_tree_hash=BASE_IDENTITY["source_tree_hash"],
+        build_config_hash=BASE_IDENTITY["build_config_hash"],
+        build_environment={"host_os": "Linux", "target_architecture": "amd64"},
+        ci_environment={
+            "provider": "github-actions",
+            "runner": "runner-1",
+            "job": "job-1",
+            "workflow": "iso-build",
+            "run_id": BASE_IDENTITY["ci_run_id"],
+            "run_attempt": BASE_IDENTITY["ci_run_attempt"],
+        },
+    )
+    document.update(
+        {
+            "build_log_sha256": "1" * 64,
+            "iso_sha256": BASE_IDENTITY["iso_sha256"],
+            "manifest_sha256": BASE_IDENTITY["manifest_sha256"],
+            "finished_at_utc": "2026-11-30T00:00:00Z",
+            "exit_code": 0,
+            "status": "PASS",
+            "signature_verification": "PASS",
+        }
+    )
+    document["platform_attestation"] = bee.sign_platform_attestation(document, key=TEST_KEY)
+    return document
 
 
 def _fixture(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
@@ -87,6 +120,18 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
                 {"name": "independent_execution", "detail": "independence=INDEPENDENCE_VERIFIED"}
             ],
         },
+        "execution": _execution_doc(),
+        "execution_verification": {
+            **BASE_IDENTITY,
+            "overall": "PASS",
+            "finalize_rc": 0,
+            "verify_rc": 0,
+            "failure_code": "",
+            "failure_reason": "",
+            "failed_checks": [],
+            "attestation_status": "PASS",
+            "attestation_detail": "verified by test trust root",
+        },
     }
     paths: dict[str, Path] = {}
     for name, document in docs.items():
@@ -96,8 +141,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
     return root, paths
 
 
-def _evaluate(root: Path, paths: dict[str, Path]) -> dict[str, Any]:
-    return rg.evaluate_gate(root, paths=paths)  # type: ignore[arg-type]
+def _evaluate(
+    root: Path, paths: dict[str, Path], *, key: bytes | None = TEST_KEY
+) -> dict[str, Any]:
+    return rg.evaluate_gate(root, paths=paths, attestation_key=key)  # type: ignore[arg-type]
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -249,6 +296,9 @@ def test_dirty_worktree_blocks_release(tmp_path: Path) -> None:
 
 def test_report_hash_and_cli(tmp_path: Path) -> None:
     root, paths = _fixture(tmp_path)
+    key_file = tmp_path / "verify.key"
+    key_file.write_bytes(TEST_KEY)
+    key_file.chmod(0o600)
     report = _evaluate(root, paths)
     assert len(report["report_sha256"]) == 64
     result = subprocess.run(
@@ -257,6 +307,8 @@ def test_report_hash_and_cli(tmp_path: Path) -> None:
             str(TOOL),
             "--root",
             str(root),
+            "--attestation-key",
+            str(key_file),
             "--output",
             str(root / "gate.json"),
             *[
@@ -281,3 +333,78 @@ def test_no_fake_pass_when_identity_missing(tmp_path: Path) -> None:
     assert not any(
         c["status"] == "PASS" for c in result["checks"] if c["check_id"] == "release.identity"
     )
+
+
+# --- LXOS-009 TASK-2/TASK-3: hard blocking and trust-root isolation ---
+
+
+def test_no_independent_key_stays_not_verified(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    result = _evaluate(root, paths, key=None)
+    assert result["overall"] == rg.RELEASE_NOT_VERIFIED
+    assert "release.attestation" in result["unverified_checks"]
+
+
+def test_key_missing_code_is_not_a_hard_failure(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    _mutate(
+        paths["execution_verification"],
+        failure_code=bee.FAILURE_ATTESTATION_KEY_MISSING,
+    )
+    result = _evaluate(root, paths, key=None)
+    assert result["overall"] == rg.RELEASE_NOT_VERIFIED
+    assert "release.execution_verification" not in result["blocked_checks"]
+
+
+def test_wrong_independent_key_blocks_release(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    result = _evaluate(root, paths, key=b"a-different-trust-root-key-0123456789")
+    assert result["overall"] == rg.RELEASE_BLOCKED
+    assert "release.attestation" in result["blocked_checks"]
+
+
+def test_tampered_attestation_claim_blocks_release(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    document = _load(paths["execution"])
+    document["platform_attestation"]["claims"]["iso_sha256"] = "0" * 64
+    _write(paths["execution"], document)
+    result = _evaluate(root, paths)
+    assert result["overall"] == rg.RELEASE_BLOCKED
+    assert "release.attestation" in result["blocked_checks"]
+
+
+def test_missing_execution_verification_stays_not_verified(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    del paths["execution_verification"]
+    result = _evaluate(root, paths)
+    assert result["overall"] == rg.RELEASE_NOT_VERIFIED
+    assert "release.execution_verification" in result["unverified_checks"]
+
+
+@pytest.mark.parametrize("field", ["finalize_rc", "verify_rc"])
+def test_nonzero_exit_code_blocks_release(tmp_path: Path, field: str) -> None:
+    root, paths = _fixture(tmp_path)
+    _mutate(paths["execution_verification"], **{field: 1})
+    result = _evaluate(root, paths)
+    assert result["overall"] == rg.RELEASE_BLOCKED
+    assert "release.execution_verification" in result["blocked_checks"]
+
+
+def test_unreadable_verification_key_blocks_release(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    result = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        attestation_key_problem="verification key could not be read",
+    )
+    assert result["overall"] == rg.RELEASE_BLOCKED
+    assert "release.attestation_key" in result["blocked_checks"]
+
+
+def test_attestation_scope_is_explicitly_disclosed(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    result = _evaluate(root, paths)
+    scope = result["attestation_scope"]
+    assert scope["proves"]
+    assert scope["does_not_prove"]

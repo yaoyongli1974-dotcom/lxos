@@ -62,6 +62,30 @@ IDENTITY_PRESENT = "PRESENT"
 IDENTITY_MISSING = "MISSING"
 IDENTITY_INVALID = "INVALID"
 
+# LXOS-009: verification failures must be recorded with an explicit reason and
+# a stable classification code.  These codes never embed key material.
+VERIFICATION_SCHEMA_VERSION = 1
+FAILURE_BUILD_FINALIZE = "BUILD_OR_FINALIZE_FAILURE"
+FAILURE_EVIDENCE_MISSING = "EVIDENCE_MISSING"
+FAILURE_HASH_MISMATCH = "HASH_MISMATCH"
+FAILURE_SIGNATURE_INVALID = "SIGNATURE_INVALID"
+FAILURE_COMMIT_MISMATCH = "COMMIT_MISMATCH"
+FAILURE_ATTESTATION_KEY_MISSING = "ATTESTATION_KEY_MISSING"
+FAILURE_UNCLASSIFIED = "UNCLASSIFIED_FAILURE"
+ATTESTATION_SCOPE = {
+    "proves": [
+        "the signed identity fields and recomputed log/ISO/manifest hashes "
+        "were bound together by the signing key",
+        "the attestation was verified against a key supplied by the independent verification step",
+    ],
+    "does_not_prove": [
+        "that two builds ran on different physical hosts",
+        "that the build job did not control the verification key",
+        "that the platform or toolchain was free of compromise",
+        "that the ISO is reproducible or releasable",
+    ],
+}
+
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BUILD_ID_RE = build_identity.BUILD_ID_RE
 FULL_SHA_RE = build_identity.FULL_SHA_RE
@@ -520,6 +544,99 @@ def verify_evidence(
     return records
 
 
+def classify_verification_failure(
+    records: list[Record],
+    *,
+    finalize_rc: int = 0,
+    attestation_status: str = NOT_VERIFIED,
+) -> tuple[str, str]:
+    """Map real verification failures to a stable, auditable reason code."""
+    failed = [record for record in records if record.status == FAIL]
+    if finalize_rc != 0:
+        return FAILURE_BUILD_FINALIZE, f"finalize exited with rc={finalize_rc}"
+    if any("exists" in record.name for record in failed):
+        names = ",".join(record.name for record in failed if "exists" in record.name)
+        return FAILURE_EVIDENCE_MISSING, f"required artifact missing: {names}"
+    if any("sha256" in record.name for record in failed):
+        names = ",".join(record.name for record in failed if "sha256" in record.name)
+        return FAILURE_HASH_MISMATCH, f"recomputed hash disagrees: {names}"
+    if any("signature" in record.name for record in failed) or attestation_status == FAIL:
+        return FAILURE_SIGNATURE_INVALID, "HMAC signature or attestation claims are invalid"
+    if any(record.name == "execution_expected_commit" for record in failed):
+        return FAILURE_COMMIT_MISMATCH, "execution evidence is bound to a different commit"
+    if attestation_status == NOT_VERIFIED:
+        return FAILURE_ATTESTATION_KEY_MISSING, "no independent verification key was supplied"
+    if failed:
+        return FAILURE_UNCLASSIFIED, "verification failed: " + ",".join(
+            record.name for record in failed
+        )
+    return "", ""
+
+
+def build_verification_report(
+    document: dict[str, Any],
+    records: list[Record],
+    *,
+    finalize_rc: int,
+    verify_rc: int,
+    attestation_status: str,
+    attestation_detail: str,
+) -> dict[str, Any]:
+    """Produce a fail-closed verification report containing actual exit codes."""
+    failed = [record for record in records if record.status == FAIL]
+    overall = "PASS" if not failed and finalize_rc == 0 and verify_rc == 0 else "FAIL"
+    code, reason = classify_verification_failure(
+        records, finalize_rc=finalize_rc, attestation_status=attestation_status
+    )
+    report: dict[str, Any] = {
+        "schema_version": VERIFICATION_SCHEMA_VERSION,
+        "purpose": "actual finalize/verify exit codes and failure classification; no key material",
+        "build_id": str(document.get("build_id", "")),
+        "execution_id": str(document.get("execution_id", "")),
+        "source_commit": str(document.get("source_commit", "")),
+        "attestation_status": attestation_status,
+        "attestation_detail": attestation_detail,
+        "attestation_scope": ATTESTATION_SCOPE,
+        "finalize_rc": finalize_rc,
+        "verify_rc": verify_rc,
+        "overall": overall,
+        "failure_code": code,
+        "failure_reason": reason,
+        "failed_checks": [
+            {"name": record.name, "status": record.status, "detail": record.detail}
+            for record in failed
+        ],
+    }
+    report["report_sha256"] = canonical_hash(
+        {key: value for key, value in report.items() if key != "report_sha256"}
+    )
+    return report
+
+
+def failure_report(
+    *,
+    finalize_rc: int,
+    verify_rc: int,
+    reason: str,
+    code: str = FAILURE_UNCLASSIFIED,
+) -> dict[str, Any]:
+    """Report even when evidence cannot be loaded at all."""
+    report = build_verification_report(
+        {},
+        [Record("execution_evidence_readable", FAIL, reason)],
+        finalize_rc=finalize_rc,
+        verify_rc=verify_rc,
+        attestation_status=NOT_VERIFIED,
+        attestation_detail="verification did not complete",
+    )
+    report["failure_code"] = code
+    report["failure_reason"] = reason
+    report["report_sha256"] = canonical_hash(
+        {key: value for key, value in report.items() if key != "report_sha256"}
+    )
+    return report
+
+
 def compare_evidence(
     document_a: dict[str, Any],
     document_b: dict[str, Any],
@@ -765,6 +882,8 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--manifest", type=Path, default=None)
     verify.add_argument("--expected-commit", default=None)
     verify.add_argument("--attestation-key", type=Path, default=None)
+    verify.add_argument("--finalize-rc", type=int, default=0)
+    verify.add_argument("--report", type=Path, default=None)
     args = parser.parse_args(argv)
 
     if args.command == "init":
@@ -792,8 +911,24 @@ def main(argv: list[str] | None = None) -> int:
         write_evidence(document, args.output)
         print(f"{args.output}: {document['status']}")
         return 0
-    document = load_evidence(args.evidence)
-    key = load_attestation_key(args.attestation_key)
+    try:
+        document = load_evidence(args.evidence)
+        key = load_attestation_key(args.attestation_key)
+    except (OSError, ValueError) as exc:
+        report = failure_report(
+            finalize_rc=args.finalize_rc,
+            verify_rc=1,
+            reason=str(exc),
+            code=FAILURE_EVIDENCE_MISSING,
+        )
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        print(f"FAIL execution evidence: {exc}", file=sys.stderr)
+        return 1
+
     attestation_status_text, attestation_detail = attestation_status(document, key=key)
     if attestation_status_text != PASS:
         print(
@@ -810,14 +945,29 @@ def main(argv: list[str] | None = None) -> int:
     for rec in records:
         if rec.status != PASS:
             print(f"{rec.status}: {rec.name}: {rec.detail}", file=sys.stderr)
-    print(
-        "PASS execution evidence"
-        if all(rec.status == PASS for rec in records if rec.name != "execution_signature")
-        else "FAIL execution evidence"
-    )
-    return (
+    verify_rc = (
         0 if all(rec.status == PASS for rec in records if rec.name != "execution_signature") else 1
     )
+    report = build_verification_report(
+        document,
+        records,
+        finalize_rc=args.finalize_rc,
+        verify_rc=verify_rc,
+        attestation_status=attestation_status_text,
+        attestation_detail=attestation_detail,
+    )
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        print(f"{args.report}: {report['overall']} ({report['failure_code'] or 'none'})")
+    print(
+        "PASS execution evidence"
+        if verify_rc == 0 and args.finalize_rc == 0
+        else "FAIL execution evidence"
+    )
+    return 0 if verify_rc == 0 and args.finalize_rc == 0 else 1
 
 
 if __name__ == "__main__":

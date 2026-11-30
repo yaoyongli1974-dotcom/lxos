@@ -265,6 +265,9 @@ jobs:
           LXOS_ATTESTATION_KEY: ${{ secrets.LXOS_ATTESTATION_KEY }}
         run: |
           set +e
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/lxos-attestation-sign.key"
+          trap 'rm -f "$KEY_FILE"' EXIT INT TERM HUP
           python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
             --stage live_build_execution --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           args="--with-sudo --build-id $LXOS_BUILD_ID --identity build/iso/build-identity.json"
@@ -293,13 +296,15 @@ jobs:
             build/iso/build-identity.json \
             --error-summary "live_build_execution rc=${rc} status=${status}" \
             --details "ISO build execution rc=${rc}; artifact presence checked in later stage"
+          finalize_rc=0
+          verify_rc=0
           if [ "$rc" -eq 0 ]; then
             ISO_NAME=$(python -c "from pathlib import Path; from lxos_meta import iso_filename; print(iso_filename(Path('.')))")
             ATTEST_ARGS=""
             if [ -n "${LXOS_ATTESTATION_KEY:-}" ]; then
-              printf '%s' "$LXOS_ATTESTATION_KEY" > build/test/reports/attestation.key
-              chmod 600 build/test/reports/attestation.key
-              ATTEST_ARGS="--attestation-key build/test/reports/attestation.key"
+              printf '%s' "$LXOS_ATTESTATION_KEY" > "$KEY_FILE"
+              chmod 600 "$KEY_FILE"
+              ATTEST_ARGS="--attestation-key $KEY_FILE"
             fi
             python tools/build_execution_evidence.py finalize \
               --evidence build/iso/execution-evidence.json \
@@ -307,13 +312,35 @@ jobs:
               --iso "build/iso/$ISO_NAME" --manifest build/iso/package-manifest.json \
               $ATTEST_ARGS --output build/iso/execution-evidence.json
             finalize_rc=$?
-            if [ "$finalize_rc" -ne 0 ]; then rc=$finalize_rc; fi
             python tools/build_execution_evidence.py verify \
               --evidence build/iso/execution-evidence.json \
               --log build/test/reports/iso-build.log \
               --iso "build/iso/$ISO_NAME" --manifest build/iso/package-manifest.json \
-              $ATTEST_ARGS --expected-commit "${{ github.sha }}"
+              $ATTEST_ARGS --expected-commit "${{ github.sha }}" \
+              --finalize-rc "$finalize_rc" \
+              --report build/test/reports/execution-verification.json
+            verify_rc=$?
           fi
+          evidence_status=NOT_VERIFIED
+          if [ "$finalize_rc" -eq 0 ] && [ "$verify_rc" -eq 0 ]; then evidence_status=PASS; fi
+          python tools/ci_stage_status.py stage \
+            --stage build_execution_verification --status "$evidence_status" \
+            --method "finalize and verify real exit codes must both be zero" \
+            --output build/test/reports/stage-build_execution_verification.json \
+            --evidence build/test/reports/execution-verification.json \
+            build/iso/execution-evidence.json \
+            --details "finalize_rc=${finalize_rc} verify_rc=${verify_rc}" \
+            --commit "${{ github.sha }}"
+          python tools/ci_stage_status.py "$([ "$evidence_status" = PASS ] && echo pass || echo fail)" \
+            --dir "$CI_STATES_DIR" --stage build_execution_verification \
+            --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID" \
+            --method "execution evidence finalize/verify exit codes" \
+            --evidence build/test/reports/execution-verification.json \
+            build/iso/execution-evidence.json \
+            --error-summary "finalize_rc=${finalize_rc} verify_rc=${verify_rc}" \
+            --details "No later step may overwrite this verification verdict"
+          if [ "$rc" -eq 0 ] && [ "$finalize_rc" -ne 0 ]; then rc="$finalize_rc"; fi
+          if [ "$rc" -eq 0 ] && [ "$verify_rc" -ne 0 ]; then rc="$verify_rc"; fi
           exit "$rc"
 
       - name: Validate ISO structure
@@ -627,6 +654,7 @@ jobs:
             --result "build_environment=${{ steps.build-env.outcome || 'skipped' }}" \
             --result "live_build_config_check=${{ steps.live-config.outcome || 'skipped' }}" \
             --result "live_build_execution=${{ steps.iso-build.outcome || 'skipped' }}" \
+            --result "build_execution_verification=${{ steps.iso-build.outcome || 'skipped' }}" \
             --result "iso_artifact_validation=${{ steps.iso-validation.outcome || 'skipped' }}" \
             --result "qemu_uefi_boot_test=${{ steps.qemu-test.outcome || 'skipped' }}" \
             --result "live_system_boot_test=${{ steps.qemu-test.outcome || 'skipped' }}" \
@@ -704,8 +732,21 @@ jobs:
           PY
           cat build/release/reproducibility.json
 
+      - name: Pre-upload secret leakage scan
+        id: secret-scan
+        if: always()
+        env:
+          LXOS_ATTESTATION_KEY: ${{ secrets.LXOS_ATTESTATION_KEY }}
+        run: |
+          python tools/artifact_secret_scan.py \
+            --root . \
+            --path build/iso \
+            --path build/test/reports \
+            --path build/release \
+            --output build/test/reports/artifact-secret-scan.json
+
       - name: Upload validated build artifacts
-        if: ${{ steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' && steps.artifact-binding.outcome == 'success' }}
+        if: ${{ steps.secret-scan.outcome == 'success' && steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' && steps.artifact-binding.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: lxos-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-r${{ github.run_id }}-a${{ github.run_attempt }}
@@ -730,20 +771,30 @@ jobs:
             build/test/reports/ci-recovery-report.json
             build/test/reports/ci-evidence-verification.json
             build/test/reports/ci-acceptance-summary.json
+            build/test/reports/execution-verification.json
+            build/test/reports/artifact-secret-scan.json
             build/release/build-environment.json
             build/release/reproducibility.json
             build/test/reports/qemu-*.log
+            !**/*.key
+            !**/attestation*
+            !**/.env*
+            !**/secret*
           if-no-files-found: error
           retention-days: 30
 
       - name: Upload diagnostic logs
-        if: always()
+        if: ${{ always() && steps.secret-scan.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: lxos-diagnostics-${{ github.run_id }}
           path: |
             build/iso/build.log
             build/test/reports/
+            !**/*.key
+            !**/attestation*
+            !**/.env*
+            !**/secret*
           if-no-files-found: ignore
 
   release-gate:
@@ -774,11 +825,23 @@ jobs:
             --name "$NAME" --dir downloaded
       - name: Evaluate unified release gate
         continue-on-error: true
+        env:
+          LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
         run: |
           set -euo pipefail
+          umask 077
+          VERIFY_KEY_FILE="$RUNNER_TEMP/lxos-attestation-verify.key"
+          trap 'rm -f "$VERIFY_KEY_FILE"' EXIT INT TERM HUP
           mkdir -p build/release build/iso build/test/reports
           if [ -d downloaded ]; then cp -a downloaded/. .; fi
-          python tools/release_gate.py --root . --output build/release/release-gate.json || true
+          GATE_ARGS=""
+          if [ -n "${LXOS_ATTESTATION_VERIFY_KEY:-}" ]; then
+            printf '%s' "$LXOS_ATTESTATION_VERIFY_KEY" > "$VERIFY_KEY_FILE"
+            chmod 600 "$VERIFY_KEY_FILE"
+            GATE_ARGS="--attestation-key $VERIFY_KEY_FILE"
+          fi
+          python tools/release_gate.py --root . $GATE_ARGS \
+            --output build/release/release-gate.json || true
           cat build/release/release-gate.json
           if ! grep -q '"overall": "RELEASE_READY"' build/release/release-gate.json; then
             echo "::warning::Release gate is not RELEASE_READY; see the uploaded report."
