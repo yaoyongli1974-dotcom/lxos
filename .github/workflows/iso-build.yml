@@ -166,22 +166,6 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - name: Freeze source identity and initialise execution evidence
-        run: |
-          set -euo pipefail
-          mkdir -p build/iso build/release "$CI_STATES_DIR"
-          python tools/build_identity.py freeze --root . \
-            --build-id "$LXOS_BUILD_ID" --build-type trusted \
-            --output build/iso/build-identity.json
-          read -r TREE CONFIG COMMIT BTYPE < <(python -c \
-            "import json; d=json.load(open('build/iso/build-identity.json')); \
-             print(d['source_tree_hash'], d['build_config_hash'], d['source_commit'], d['build_type'])")
-          python tools/build_execution_evidence.py init \
-            --build-id "$LXOS_BUILD_ID" --commit "$COMMIT" \
-            --source-tree-hash "$TREE" --build-config-hash "$CONFIG" \
-            --build-type "$BTYPE" --output build/iso/execution-evidence.json
-          echo "identity frozen: commit=${COMMIT:0:12} build_id=$LXOS_BUILD_ID"
-
       - name: Resolve artifact metadata
         id: meta
         run: |
@@ -266,14 +250,6 @@ jobs:
             --details "Disk, memory, tool versions and env check are in the evidence log; rc=${rc}"
           exit "$rc"
 
-      - name: Capture typed build environment schema
-        run: |
-          set -euo pipefail
-          python tools/build_environment.py capture --root . \
-            --output build/release/build-environment.json
-          python tools/build_environment.py verify \
-            --environment build/release/build-environment.json
-
       - name: Real live-build configuration check
         id: live-config
         run: |
@@ -305,6 +281,30 @@ jobs:
             --error-summary "live_build_config_check rc=${rc} status=${status}" \
             --details "Real lb config execution; static PASS does not imply this PASS; rc=${rc}"
           exit "$rc"
+
+      - name: Freeze source identity and initialise execution evidence
+        run: |
+          set -euo pipefail
+          mkdir -p build/iso build/release "$CI_STATES_DIR"
+          python tools/build_identity.py freeze --root . \
+            --build-id "$LXOS_BUILD_ID" --build-type trusted \
+            --output build/iso/build-identity.json
+          read -r TREE CONFIG COMMIT BTYPE < <(python -c \
+            "import json; d=json.load(open('build/iso/build-identity.json')); \
+             print(d['source_tree_hash'], d['build_config_hash'], d['source_commit'], d['build_type'])")
+          python tools/build_execution_evidence.py init \
+            --build-id "$LXOS_BUILD_ID" --commit "$COMMIT" \
+            --source-tree-hash "$TREE" --build-config-hash "$CONFIG" \
+            --build-type "$BTYPE" --output build/iso/execution-evidence.json
+          echo "identity frozen: commit=${COMMIT:0:12} build_id=$LXOS_BUILD_ID"
+
+      - name: Capture typed build environment schema
+        run: |
+          set -euo pipefail
+          python tools/build_environment.py capture --root . \
+            --output build/release/build-environment.json
+          python tools/build_environment.py verify \
+            --environment build/release/build-environment.json
 
       - name: Build ISO
         id: iso-build

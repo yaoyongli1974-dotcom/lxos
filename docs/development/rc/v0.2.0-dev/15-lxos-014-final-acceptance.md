@@ -90,3 +90,14 @@
 2. 采集 Path A blocking 证据、Path B success 证据、unified gate report、最终 artifact ID 与下载后 SHA256。
 3. 如需 API 最小权限闭环 PASS，配置只读环境配置凭证 `GH_ENV_READ_TOKEN` 并复验。
 4. 用户此前在聊天中明文提供过 GitHub token，必须轮换/撤销；本报告和任何提交均不包含 token 或 secret 值。
+
+## 6c 云端 run #4/#5 失败与修复
+
+真实云端 run `46405463498`（#4，commit `4ee1a46`）与 `46406542927`（#5，同 commit）均在 build-iso 的 `Build ISO` 步骤失败，未产生 Path A/B 证据。
+
+* #3 `46398471136`（commit `c0328124`）根因：live-build `3.0~a57-1` 不接受五个较新 `lb config` 参数；同时多处 `--evidence` 后跟裸位置参数导致 `unrecognized arguments`。修复：`config/live-build/auto/config` 增加 `lb_supports_option()`，仅在本地 `lb config --help` 支持时追加这些参数；workflow 全部 `--evidence` 改为可重复单路径。
+* #4/#5 根因：身份冻结发生在 `Real live-build configuration check` 之前，该检查会生成 `config/includes.chroot/etc/lxos/*` 等构建输入，导致 `identity_build_config_hash`、`identity_input_manifest_hash` 与计数在 `lxos-build-iso --identity` 复核时 FAIL。修复：将 `Freeze source identity and initialise execution evidence` 与 `Capture typed build environment schema` 移到 `Real live-build configuration check` 之后、`Build ISO` 之前，不降低任何身份校验。
+* 新增回归测试：`test_unsupported_live_build_flags_are_conditional`、`test_no_bare_multi_path_evidence_arguments`、`test_identity_freeze_follows_live_config_generation`。
+* 本地门禁：pytest 526 passed，ruff/format/mypy(25)/doc/project PASS。
+
+CLOUD_PATH_A / CLOUD_PATH_B / FINAL_ISO_SHA256_CONSISTENCY 仍为 NOT VERIFIED，等待修复后新云端 run。

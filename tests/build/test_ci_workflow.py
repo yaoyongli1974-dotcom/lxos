@@ -447,3 +447,25 @@ def test_no_bare_multi_path_evidence_arguments() -> None:
                     continue
                 parts = cleaned.split()
                 assert len(parts) == 2, (job_name, step.get("name"), cleaned)
+
+
+def test_identity_freeze_follows_live_config_generation() -> None:
+    steps = _steps(_workflow()["jobs"]["build-iso"])
+    names = [str(step.get("name", "")) for step in steps]
+    live = next(
+        index
+        for index, name in enumerate(names)
+        if name.startswith("Real live-build configuration check")
+    )
+    freeze = next(
+        index
+        for index, name in enumerate(names)
+        if name.startswith("Freeze source identity and initialise execution evidence")
+    )
+    environment = next(
+        index
+        for index, name in enumerate(names)
+        if name.startswith("Capture typed build environment schema")
+    )
+    build = next(index for index, name in enumerate(names) if name.startswith("Build ISO"))
+    assert live < freeze < environment < build
