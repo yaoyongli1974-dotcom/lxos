@@ -37,6 +37,16 @@ def _reasons(report: dict[str, object]) -> set[str]:
     return {finding["reason"] for finding in report["findings"]}  # type: ignore[union-attr]
 
 
+def test_benign_nested_directory_passes(tmp_path: Path) -> None:
+    root, uploads = _tree(tmp_path)
+    nested = uploads / "states"
+    nested.mkdir()
+    (nested / "state-pass.json").write_text('{"status": "PASS"}\n', encoding="utf-8")
+    report = _report(root)
+    assert report["overall"] == "PASS"
+    assert report["findings"] == []
+
+
 def test_clean_upload_tree_passes(tmp_path: Path) -> None:
     root, _ = _tree(tmp_path)
     report = _report(root)

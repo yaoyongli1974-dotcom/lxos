@@ -235,6 +235,8 @@ def scan_and_verify(
                 scanned.append(relative)
                 continue
 
+        if item.is_dir() and not item.is_symlink():
+            continue
         try:
             info = item.stat()
             if not stat.S_ISREG(info.st_mode):
