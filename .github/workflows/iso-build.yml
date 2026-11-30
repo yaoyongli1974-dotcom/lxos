@@ -499,7 +499,7 @@ jobs:
             python tools/ci_stage_status.py start --dir "$CI_STATES_DIR" \
               --stage "$stage" --commit "${{ github.sha }}" --build-id "$LXOS_BUILD_ID"
           done
-          make iso-runtime-test RUNTIME_ARGS="--iso build/iso/lxos-0.2.0-dev-amd64.iso --output-dir build/iso/runtime-evidence --timeout 120" \
+          make iso-runtime-test RUNTIME_ARGS="--iso ${{ steps.iso-path.outputs.path }} --output-dir build/iso/runtime-evidence --timeout 120" \
             2>&1 | tee build/test/reports/runtime-evidence.log
           rc=${PIPESTATUS[0]}
           readarray -t runtime < <(
@@ -926,6 +926,26 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+
+      # Independent check: runs before any step that reads LXOS_ATTESTATION_VERIFY_KEY
+      # and hard-fails on its own; it never suppresses a nonzero exit status.
+      - name: Verify protected environment configuration
+        id: env-protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python tools/environment_protection_verify.py \
+            --repo "${{ github.repository }}" \
+            --environment lxos-release-gate \
+            --ref "${{ github.ref_name }}" \
+            --commit "${{ github.sha }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --workflow .github/workflows/iso-build.yml \
+            --output build/test/reports/environment-protection.json
+          cat build/test/reports/environment-protection.json
+
       - name: Download cross-job evidence artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1003,19 +1023,6 @@ jobs:
           cat build/release/release-gate.json
           exit "$gate_rc"
 
-      - name: Verify protected environment configuration
-        id: env-protection
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python tools/environment_protection_verify.py \
-            --repo "${{ github.repository }}" \
-            --environment lxos-release-gate \
-            --ref "${{ github.ref_name }}" \
-            --workflow .github/workflows/iso-build.yml \
-            --output build/test/reports/environment-protection.json
-          cat build/test/reports/environment-protection.json
       - name: Scan release gate evidence for secrets
         id: release-secret-scan
         if: always()
@@ -1051,8 +1058,8 @@ jobs:
         with:
           name: ${{ needs.build-iso.outputs.final_artifact }}
           path: |
-            build/iso/*.iso
-            build/iso/*.sha256
+            ${{ needs.build-iso.outputs.iso_path }}
+            ${{ needs.build-iso.outputs.iso_path }}.sha256
             build/iso/build-info.json
             build/iso/package-manifest.json
             build/iso/validation-report.json

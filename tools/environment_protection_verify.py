@@ -80,11 +80,33 @@ def _overall(checks: list[dict[str, str]]) -> str:
     return PASS
 
 
-def _finish(checks: list[dict[str, str]], ref: str) -> dict[str, Any]:
+def _finish(
+    checks: list[dict[str, str]],
+    ref: str,
+    *,
+    repo: str | None = None,
+    environment: str | None = None,
+    workflow: str | None = None,
+    commit: str | None = None,
+    run_id: str | None = None,
+    run_attempt: str | None = None,
+) -> dict[str, Any]:
+    """Build the canonical report.
+
+    The context fields bind the report to a specific repository, environment,
+    workflow and run.  They are deliberately limited to public identifiers:
+    no API payload, reviewer identity, token or raw error is ever recorded.
+    """
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "purpose": "read-only GitHub environment protection verification (no evidence, no PASS)",
         "ref": str(ref),
+        "repo": "" if repo is None else str(repo),
+        "environment": "" if environment is None else str(environment),
+        "workflow": "" if workflow is None else str(workflow),
+        "commit": "" if commit is None else str(commit),
+        "run_id": "" if run_id is None else str(run_id),
+        "run_attempt": "" if run_attempt is None else str(run_attempt),
         "checks": checks,
         "overall": _overall(checks),
     }
@@ -288,15 +310,33 @@ def verify_environment(
     *,
     ref: str,
     api_error: str | None = None,
+    repo: str | None = None,
+    environment: str = DEFAULT_ENVIRONMENT,
+    commit: str | None = None,
+    run_id: str | None = None,
+    run_attempt: str | None = None,
+    workflow_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Verify environment protection evidence; return a canonical report.
 
     ``document`` is the environment API payload or ``None``.  ``api_error`` is
     a *classified* error phrase (never raw stderr).  No evidence produces
     NOT_VERIFIED checks, never PASS.
+
+    The optional context arguments bind the report to the repository,
+    environment, workflow text and run being verified.  Only public
+    identifiers are recorded; secrets and reviewer identities never are.
     """
-    environment = None if api_error else _environment_object(document)
-    if environment is None:
+    bindings: dict[str, str | None] = {
+        "repo": repo,
+        "environment": environment,
+        "workflow": None if workflow_path is None else str(workflow_path),
+        "commit": commit,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+    }
+    environment_object = None if api_error else _environment_object(document)
+    if environment_object is None:
         checks = [
             _check(
                 "environment_api",
@@ -310,7 +350,7 @@ def verify_environment(
             _check(name, NOT_VERIFIED, "environment API evidence unavailable")
             for name in _CHECK_NAMES
         )
-        return _finish(checks, ref)
+        return _finish(checks, ref, **bindings)
 
     checks = [
         _check(
@@ -321,7 +361,7 @@ def verify_environment(
     ]
 
     reviewers: list[dict[str, Any]] = []
-    rules = environment.get("protection_rules")
+    rules = environment_object.get("protection_rules")
     if isinstance(rules, list):
         for rule in rules:
             if (
@@ -345,10 +385,12 @@ def verify_environment(
         )
     )
 
-    policy_value = environment.get("deployment_branch_policy")
+    policy_value = environment_object.get("deployment_branch_policy")
     policy = policy_value if isinstance(policy_value, dict) else {}
-    branches = _allowed_branches(policy) or _named_strings(environment.get("allowed_branches"))
-    types = _allowed_types(policy) or _named_strings(environment.get("allowed_branch_types"))
+    branches = _allowed_branches(policy) or _named_strings(
+        environment_object.get("allowed_branches")
+    )
+    types = _allowed_types(policy) or _named_strings(environment_object.get("allowed_branch_types"))
     protected = policy.get("protected_branches") is True
     custom = policy.get("custom_branch_policies") is True or policy.get("custom") is True
     policy_ok = protected or (custom and bool(branches or types))
@@ -375,7 +417,7 @@ def verify_environment(
         )
     checks.append(branch_check)
     checks.extend(_workflow_checks(workflow_text))
-    return _finish(checks, ref)
+    return _finish(checks, ref, **bindings)
 
 
 def _read_api_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -428,6 +470,21 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("GITHUB_REF_NAME", ""),
         help="current ref to check against allowed branches",
     )
+    parser.add_argument(
+        "--commit",
+        default=os.environ.get("GITHUB_SHA", ""),
+        help="commit SHA this verification is bound to (GITHUB_SHA)",
+    )
+    parser.add_argument(
+        "--run-id",
+        default=os.environ.get("GITHUB_RUN_ID", ""),
+        help="workflow run id this verification is bound to (GITHUB_RUN_ID)",
+    )
+    parser.add_argument(
+        "--run-attempt",
+        default=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        help="workflow run attempt this verification is bound to (GITHUB_RUN_ATTEMPT)",
+    )
     parser.add_argument("--api-json", type=Path, default=None, help="pre-captured GH API JSON")
     parser.add_argument("--workflow", type=Path, default=None, help="workflow file to inspect")
     parser.add_argument("--output", type=Path, default=None, help="canonical report path")
@@ -449,7 +506,18 @@ def main(argv: list[str] | None = None) -> int:
         workflow_text = workflow_path.read_text(encoding="utf-8")
     except OSError:
         workflow_text = ""
-    report = verify_environment(document, workflow_text, ref=args.ref, api_error=api_error)
+    report = verify_environment(
+        document,
+        workflow_text,
+        ref=args.ref,
+        api_error=api_error,
+        repo=args.repo,
+        environment=args.environment,
+        workflow_path=str(workflow_path),
+        commit=args.commit,
+        run_id=args.run_id,
+        run_attempt=args.run_attempt,
+    )
 
     try:
         output.parent.mkdir(parents=True, exist_ok=True)

@@ -239,3 +239,62 @@ def test_scan_report_filenames_do_not_trip_the_scanner() -> None:
     }
     for name in scan_reports:
         assert not re.search(r"(?i)(secret|key|token|password|credential)", name)
+
+
+def test_environment_protection_precedes_any_verification_key_use() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    env_indices = [i for i, step in enumerate(steps) if step.get("id") == "env-protection"]
+    assert len(env_indices) == 1, env_indices
+    key_indices = [
+        i
+        for i, step in enumerate(steps)
+        if "LXOS_ATTESTATION_VERIFY_KEY" in str(step.get("run", ""))
+    ]
+    assert key_indices, "no step uses the verification key"
+    assert env_indices[0] < min(key_indices)
+
+
+def test_workflow_has_no_hardcoded_versioned_iso_names() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    for name in ("lxos-0.2.0-dev-amd64.iso", "lxos-$(cat VERSION)-amd64.iso"):
+        assert name not in text, name
+
+
+def test_final_release_upload_uses_authoritative_iso_path() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    final = next(
+        step for step in steps if str(step.get("name", "")).startswith("Upload final validated ISO")
+    )
+    paths = str(final.get("with", {}).get("path", ""))
+    assert "${{ needs.build-iso.outputs.iso_path }}" in paths
+    assert "${{ needs.build-iso.outputs.iso_path }}.sha256" in paths
+    assert "*.iso" not in paths
+    assert "*.sha256" not in paths
+
+
+def test_workflow_never_swallows_verification_errors() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "continue-on-error" not in text
+    assert "|| true" not in text
+    env_step = next(
+        step
+        for step in _steps(_workflow()["jobs"]["release-gate"])
+        if step.get("id") == "env-protection"
+    )
+    assert "continue-on-error" not in str(env_step)
+    assert "|| true" not in str(env_step.get("run", ""))
+
+
+def test_final_upload_requires_every_prior_gate_success() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    final_index = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("name", "")).startswith("Upload final validated ISO")
+    )
+    condition = str(steps[final_index].get("if", ""))
+    assert "success()" in condition
+    for step in steps[:final_index]:
+        step_id = step.get("id")
+        if step_id:
+            assert f"steps.{step_id}.outcome == 'success'" in condition, step_id
