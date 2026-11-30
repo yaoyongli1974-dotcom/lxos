@@ -619,3 +619,227 @@ def test_release_key_boundary_not_verified_without_key_use() -> None:
     )
     report = _verify(_api_document(), workflow=workflow)
     assert _statuses(report)["release_key_boundary"] == "NOT_VERIFIED"
+
+
+# --- LXOS-014: minimal-permission API reads and honest failure blocking ----
+
+
+def test_dedicated_credential_source_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GH_ENV_READ_TOKEN", TOKEN)
+    report = _verify(_api_document())
+    assert report["api_permission_source"] == "dedicated-read-credential"
+    assert report["overall"] == "PASS"
+    assert TOKEN not in json.dumps(report, sort_keys=True)
+
+
+def test_default_token_source_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GH_ENV_READ_TOKEN", raising=False)
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    report = _verify(_api_document())
+    assert report["api_permission_source"] == "default-github-token"
+    assert TOKEN not in json.dumps(report, sort_keys=True)
+
+
+@pytest.mark.parametrize(
+    ("api_error", "expected_status"),
+    [
+        ("HTTP 401 Unauthorized", "401"),
+        ("HTTP 403 Forbidden", "403"),
+        ("HTTP 404 Not Found", "404"),
+        ("GitHub API request timed out", "timeout"),
+        ("GitHub API request could not be completed", "timeout"),
+        ("GitHub API response was not valid JSON", "malformed"),
+        ("GitHub API response was not an object", "malformed"),
+    ],
+)
+def test_classified_api_errors_are_never_pass(api_error: str, expected_status: str) -> None:
+    report = _verify(None, api_error=api_error)
+    assert report["api_status"] == expected_status
+    assert report["overall"] == "NOT_VERIFIED"
+    assert all(check["status"] == "NOT_VERIFIED" for check in report["checks"])
+
+
+def test_api_status_is_ok_only_with_environment_evidence() -> None:
+    assert _verify(_api_document())["api_status"] == "ok"
+    error_payload = {"message": "Not Found", "documentation_url": "https://docs.example.test"}
+    assert _verify(error_payload)["api_status"] == "unavailable"
+
+
+@pytest.mark.parametrize(
+    "reviewers",
+    [[], [{}], [{"login": "   "}], [{"id": ""}], ["anonymous"], [None]],
+)
+def test_reviewers_without_identity_are_not_verified(reviewers: Any) -> None:
+    report = _verify(_api_document(reviewers=reviewers))
+    assert _statuses(report)["required_reviewers"] == "NOT_VERIFIED"
+    assert report["overall"] == "NOT_VERIFIED"
+
+
+def test_nested_custom_policy_without_branches_is_not_verified() -> None:
+    report = _verify(_api_document(policy={"custom": {"custom_branch_policies": True}}))
+    assert _statuses(report)["branch_policy"] == "NOT_VERIFIED"
+    assert _statuses(report)["current_branch_allowed"] == "NOT_VERIFIED"
+    assert report["overall"] == "NOT_VERIFIED"
+
+
+def test_api_permission_source_is_bound_into_hash() -> None:
+    first = epv.verify_environment(
+        _api_document(), WORKFLOW, ref="main", api_permission_source=epv.DEDICATED_READ_CREDENTIAL
+    )
+    second = epv.verify_environment(
+        _api_document(), WORKFLOW, ref="main", api_permission_source=epv.DEFAULT_GITHUB_TOKEN
+    )
+    assert first["api_permission_source"] == "dedicated-read-credential"
+    assert second["api_permission_source"] == "default-github-token"
+    assert first["report_sha256"] != second["report_sha256"]
+
+
+def test_api_status_is_bound_into_hash() -> None:
+    first = epv.verify_environment(_api_document(), WORKFLOW, ref="main", api_status="ok")
+    second = epv.verify_environment(_api_document(), WORKFLOW, ref="main", api_status="unavailable")
+    assert first["api_status"] == "ok"
+    assert second["api_status"] == "unavailable"
+    assert first["report_sha256"] != second["report_sha256"]
+
+
+def test_bound_report_has_both_new_fields_without_secret_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GH_ENV_READ_TOKEN", TOKEN)
+    report = _verify_bound(_api_document(reviewers=[{"id": 1, "login": TOKEN}]))
+    assert report["api_permission_source"] == "dedicated-read-credential"
+    assert report["api_status"] == "ok"
+    serialized = json.dumps(report, sort_keys=True)
+    assert TOKEN not in serialized
+    assert "LXOS_ATTESTATION_VERIFY_KEY" not in serialized
+    payload = {key: value for key, value in report.items() if key != "report_sha256"}
+    assert report["report_sha256"] == epv._canonical_hash(payload)
+
+
+def test_cli_prefers_dedicated_read_token_without_echoing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child_envs: list[dict[str, str]] = []
+
+    def fake_run(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        child_envs.append(dict(kwargs["env"]))
+        return SimpleNamespace(returncode=0, stdout=json.dumps(_api_document()), stderr="")
+
+    monkeypatch.setattr(epv.subprocess, "run", fake_run)
+    monkeypatch.setenv("GH_ENV_READ_TOKEN", TOKEN)
+    monkeypatch.setenv("GH_TOKEN", "ghp_defaulttokenvalue")
+    workflow = tmp_path / "workflow.yml"
+    workflow.write_text(WORKFLOW, encoding="utf-8")
+    output = tmp_path / "report.json"
+    code = epv.main(
+        [
+            "--repo",
+            "owner/repo",
+            "--environment",
+            "lxos-release-gate",
+            "--ref",
+            "main",
+            "--workflow",
+            str(workflow),
+            "--output",
+            str(output),
+        ]
+    )
+    serialized = output.read_text(encoding="utf-8")
+    report = json.loads(serialized)
+    assert code == 0
+    assert report["api_permission_source"] == "dedicated-read-credential"
+    assert child_envs[0]["GH_TOKEN"] == TOKEN
+    assert TOKEN not in serialized
+    assert "ghp_defaulttokenvalue" not in serialized
+
+
+def test_cli_gh_api_401_is_not_verified(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            returncode=1, stdout="", stderr="gh: Unauthorized (HTTP 401) credential"
+        )
+
+    monkeypatch.setattr(epv.subprocess, "run", fake_run)
+    workflow = tmp_path / "workflow.yml"
+    workflow.write_text(WORKFLOW, encoding="utf-8")
+    output = tmp_path / "report.json"
+    code = epv.main(
+        [
+            "--repo",
+            "owner/repo",
+            "--environment",
+            "lxos-release-gate",
+            "--ref",
+            "main",
+            "--workflow",
+            str(workflow),
+            "--output",
+            str(output),
+        ]
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert code == 1
+    assert report["api_status"] == "401"
+    assert report["overall"] == "NOT_VERIFIED"
+    assert "credential" not in output.read_text(encoding="utf-8")
+
+
+def test_cli_gh_api_timeout_is_not_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_run(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        raise subprocess.TimeoutExpired(args[0], 30)
+
+    monkeypatch.setattr(epv.subprocess, "run", fake_run)
+    workflow = tmp_path / "workflow.yml"
+    workflow.write_text(WORKFLOW, encoding="utf-8")
+    output = tmp_path / "report.json"
+    code = epv.main(
+        [
+            "--repo",
+            "owner/repo",
+            "--environment",
+            "lxos-release-gate",
+            "--ref",
+            "main",
+            "--workflow",
+            str(workflow),
+            "--output",
+            str(output),
+        ]
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert code == 1
+    assert report["api_status"] == "timeout"
+    assert report["overall"] == "NOT_VERIFIED"
+
+
+def test_cli_gh_api_malformed_json_is_not_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_run(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(returncode=0, stdout="not valid json", stderr="")
+
+    monkeypatch.setattr(epv.subprocess, "run", fake_run)
+    workflow = tmp_path / "workflow.yml"
+    workflow.write_text(WORKFLOW, encoding="utf-8")
+    output = tmp_path / "report.json"
+    code = epv.main(
+        [
+            "--repo",
+            "owner/repo",
+            "--environment",
+            "lxos-release-gate",
+            "--ref",
+            "main",
+            "--workflow",
+            str(workflow),
+            "--output",
+            str(output),
+        ]
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert code == 1
+    assert report["api_status"] == "malformed"
+    assert report["overall"] == "NOT_VERIFIED"

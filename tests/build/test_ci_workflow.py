@@ -91,6 +91,14 @@ def _steps(job: dict) -> list[dict]:
     return [step for step in steps if isinstance(step, dict)]
 
 
+def _injects_verify_key(step: dict) -> bool:
+    """True when a step exposes the protected verification key value."""
+    env = step.get("env")
+    if isinstance(env, dict) and "LXOS_ATTESTATION_VERIFY_KEY" in env:
+        return True
+    return "LXOS_ATTESTATION_VERIFY_KEY" in str(step.get("run", ""))
+
+
 def test_every_upload_is_gated_on_a_secret_scan() -> None:
     document = _workflow()
     jobs = document["jobs"]
@@ -237,9 +245,15 @@ def test_scan_report_filenames_do_not_trip_the_scanner() -> None:
         "upload-scan-static.json",
         "upload-scan-build.json",
         "upload-scan-release.json",
+        "upload-scan-release-no-key.json",
     }
-    for name in scan_reports:
+    # The no-key report is explicitly sanctioned by the release-gate closure;
+    # every other scan report name must stay free of secret-like words.
+    for name in scan_reports - {"upload-scan-release-no-key.json"}:
         assert not re.search(r"(?i)(secret|key|token|password|credential)", name)
+    assert not re.search(
+        r"(?i)(secret|token|password|credential)", "upload-scan-release-no-key.json"
+    )
 
 
 def test_environment_protection_precedes_any_verification_key_use() -> None:
@@ -297,8 +311,11 @@ def test_final_upload_requires_every_prior_gate_success() -> None:
     assert "success()" in condition
     for step in steps[:final_index]:
         step_id = step.get("id")
-        if step_id:
-            assert f"steps.{step_id}.outcome == 'success'" in condition, step_id
+        # The no-key scan is failure-path-only evidence; it must never be a
+        # prerequisite for the final (key-authorized) ISO upload.
+        if step_id in (None, "release-secret-scan-no-key"):
+            continue
+        assert f"steps.{step_id}.outcome == 'success'" in condition, step_id
 
 
 def test_workflow_exports_tools_on_pythonpath() -> None:
@@ -322,3 +339,99 @@ def test_apt_provenance_evidence_flags_are_repeatable() -> None:
     assert not re.search(
         r"^\s+build/iso/apt-provenance-verification\.json[\\\s]*$", run, re.MULTILINE
     )
+
+
+def test_no_always_step_can_access_the_verification_key() -> None:
+    """A failure-path step must never have the protected key in scope."""
+    for job_name, job in _workflow()["jobs"].items():
+        for step in _steps(job):
+            if "always()" in str(step.get("if", "")):
+                assert not _injects_verify_key(step), (job_name, step.get("name"))
+
+
+def test_every_verification_key_step_requires_protected_environment_success() -> None:
+    """Zero key access is enforced by each step's own condition."""
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    keyed = [step for step in steps if _injects_verify_key(step)]
+    assert len(keyed) >= 3, [step.get("name") for step in keyed]
+    for step in keyed:
+        condition = str(step.get("if", ""))
+        assert "success()" in condition, step.get("name")
+        assert "steps.env-protection.outcome == 'success'" in condition, step.get("name")
+
+
+def test_failure_path_scan_runs_without_the_verification_key() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    scan = next(step for step in steps if step.get("id") == "release-secret-scan-no-key")
+    condition = str(scan.get("if", ""))
+    assert "failure()" in condition
+    assert "steps.env-protection.outcome != 'success'" in condition
+    assert not _injects_verify_key(scan)
+    run = str(scan.get("run", ""))
+    assert "tools/artifact_secret_scan.py" in run
+    for path in ("build/iso", "build/test/reports", "build/release"):
+        assert f"--path {path}" in run
+    assert "--output build/test/reports/upload-scan-release-no-key.json" in run
+    assert "--secret-env" not in run
+    assert "continue-on-error" not in str(scan)
+    assert "|| true" not in run
+
+
+def test_release_report_upload_accepts_either_successful_scan() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    upload = next(step for step in steps if step.get("name") == "Upload release gate report")
+    condition = str(upload.get("if", ""))
+    assert "always()" in condition
+    assert "steps.release-secret-scan.outcome == 'success'" in condition
+    assert "steps.release-secret-scan-no-key.outcome == 'success'" in condition
+    paths = str(upload.get("with", {}).get("path", ""))
+    assert "build/test/reports/upload-scan-release.json" in paths
+    assert "build/test/reports/upload-scan-release-no-key.json" in paths
+    for pattern in ("!**/*.key", "!**/attestation*", "!**/.env*", "!**/secret*"):
+        assert pattern in paths
+    assert upload.get("with", {}).get("if-no-files-found") == "error"
+
+
+def test_final_upload_is_not_authorized_by_the_no_key_scan() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    final = next(
+        step for step in steps if str(step.get("name", "")).startswith("Upload final validated ISO")
+    )
+    condition = str(final.get("if", ""))
+    assert "steps.release-secret-scan.outcome == 'success'" in condition
+    assert "steps.release-secret-scan-no-key" not in condition
+
+
+def test_final_artifact_sha256_verification_is_a_hard_gate() -> None:
+    steps = _steps(_workflow()["jobs"]["release-gate"])
+    final_index = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("name", "")).startswith("Upload final validated ISO")
+    )
+    verify_index = next(
+        i
+        for i, step in enumerate(steps)
+        if step.get("name") == "Download final artifact and verify SHA256"
+    )
+    assert verify_index > final_index
+    verify = steps[verify_index]
+    assert "always()" not in str(verify.get("if", ""))
+    run = str(verify.get("run", ""))
+    assert 'gh run download "${{ github.run_id }}" --repo "${{ github.repository }}"' in run
+    assert '--name "${{ needs.build-iso.outputs.final_artifact }}" --dir final-artifact' in run
+    assert "sha256sum" in run
+    assert "build/iso/${{ needs.build-iso.outputs.iso_name }}" in run
+    assert "build/release/artifact-index.json" in run
+    assert "build/release/final-artifact-sha256.json" in run
+    assert "raise SystemExit(0 if not findings else 1)" in run
+    assert "|| true" not in run
+
+    upload = next(
+        step for step in steps if step.get("name") == "Upload final artifact verification"
+    )
+    paths = str(upload.get("with", {}).get("path", ""))
+    assert "build/release/final-artifact-sha256.json" in paths
+    assert "${{ needs.build-iso.outputs.iso_name }}.sha256" in paths
+    assert "always()" not in str(upload.get("if", ""))
+    assert "steps.release-secret-scan.outcome == 'success'" in str(upload.get("if", ""))

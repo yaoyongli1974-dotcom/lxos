@@ -976,8 +976,12 @@ jobs:
             --index build/release/artifact-index.json \
             --expected-iso "${{ needs.build-iso.outputs.iso_path }}"
 
+      # The verification key is injected only after the independent protected
+      # environment check has succeeded.  On the failure path this step is
+      # skipped, so the key value is never made available to the job.
       - name: Execute release gate blocking and success paths
         id: path-probe
+        if: ${{ success() && steps.env-protection.outcome == 'success' }}
         env:
           LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
         run: |
@@ -1001,6 +1005,7 @@ jobs:
 
       - name: Evaluate unified release gate
         id: release-gate
+        if: ${{ success() && steps.env-protection.outcome == 'success' }}
         env:
           LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
         run: |
@@ -1024,9 +1029,11 @@ jobs:
           cat build/release/release-gate.json
           exit "$gate_rc"
 
+      # Keyed scan: success path only.  This is the only step allowed to read
+      # LXOS_ATTESTATION_VERIFY_KEY and it never runs on a failure path.
       - name: Scan release gate evidence for secrets
         id: release-secret-scan
-        if: always()
+        if: ${{ success() && steps.env-protection.outcome == 'success' }}
         env:
           LXOS_ATTESTATION_VERIFY_KEY: ${{ secrets.LXOS_ATTESTATION_VERIFY_KEY }}
         run: |
@@ -1035,8 +1042,21 @@ jobs:
             --output build/test/reports/upload-scan-release.json \
             --secret-env LXOS_ATTESTATION_VERIFY_KEY
 
+      # Failure path: prove the uploaded evidence is clean without ever
+      # injecting the verification key.  Missing build directories are created
+      # empty so the scan can report what is actually present.
+      - name: Scan release gate failure evidence for secrets (no verify key)
+        id: release-secret-scan-no-key
+        if: ${{ failure() && steps.env-protection.outcome != 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/iso build/test/reports build/release
+          python tools/artifact_secret_scan.py --root . \
+            --path build/iso --path build/test/reports --path build/release \
+            --output build/test/reports/upload-scan-release-no-key.json
+
       - name: Upload release gate report
-        if: ${{ always() && steps.release-secret-scan.outcome == 'success' }}
+        if: ${{ always() && (steps.release-secret-scan.outcome == 'success' || steps.release-secret-scan-no-key.outcome == 'success') }}
         uses: actions/upload-artifact@v4
         with:
           name: lxos-release-gate-${{ github.run_id }}-a${{ github.run_attempt }}
@@ -1046,6 +1066,7 @@ jobs:
             build/test/reports/release-gate-paths.json
             build/test/reports/environment-protection.json
             build/test/reports/upload-scan-release.json
+            build/test/reports/upload-scan-release-no-key.json
             !**/*.key
             !**/attestation*
             !**/.env*
@@ -1068,6 +1089,97 @@ jobs:
             build/iso/execution-evidence.json
             build/iso/artifact-binding.json
             build/release/release-gate.json
+            !**/*.key
+            !**/attestation*
+            !**/.env*
+            !**/secret*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Download final artifact and verify SHA256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" \
+            --name "${{ needs.build-iso.outputs.final_artifact }}" --dir final-artifact
+          SOURCE_ISO="build/iso/${{ needs.build-iso.outputs.iso_name }}"
+          DOWNLOADED_ISO=$(find final-artifact -type f \
+            -name "${{ needs.build-iso.outputs.iso_name }}" -print -quit)
+          if [ -z "$DOWNLOADED_ISO" ]; then
+            echo "final artifact does not contain the authoritative ISO" >&2
+            exit 1
+          fi
+          SOURCE_SHA=$(sha256sum "$SOURCE_ISO" | awk '{print $1}')
+          DOWNLOADED_SHA=$(sha256sum "$DOWNLOADED_ISO" | awk '{print $1}')
+          python - "$SOURCE_SHA" "$DOWNLOADED_SHA" "$SOURCE_ISO" "$DOWNLOADED_ISO" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          source_sha, downloaded_sha, source_iso, downloaded_iso = sys.argv[1:5]
+          iso_name = Path(source_iso).name
+          findings: list[str] = []
+          sidecar_hashes: dict[str, str] = {}
+
+          for label, sidecar in (
+              ("source", Path(f"{source_iso}.sha256")),
+              ("downloaded", Path(f"{downloaded_iso}.sha256")),
+          ):
+              if not sidecar.is_file():
+                  findings.append(f"{label} sidecar missing: {sidecar}")
+                  continue
+              fields = sidecar.read_text(encoding="utf-8").split()
+              value = fields[0] if fields else ""
+              sidecar_hashes[label] = value
+              if value != source_sha:
+                  findings.append(f"{label} sidecar SHA256 differs from source ISO")
+
+          if downloaded_sha != source_sha:
+              findings.append("downloaded ISO SHA256 differs from source ISO")
+
+          index_sha = None
+          index = Path("build/release/artifact-index.json")
+          if index.is_file():
+              document = json.loads(index.read_text(encoding="utf-8"))
+              for entry in document.get("files", []):
+                  if isinstance(entry, dict) and Path(str(entry.get("path", ""))).name == iso_name:
+                      index_sha = str(entry.get("sha256", ""))
+                      break
+              if index_sha is None:
+                  findings.append("artifact index has no entry for the authoritative ISO")
+              elif index_sha != source_sha:
+                  findings.append("artifact index SHA256 differs from source ISO")
+          else:
+              findings.append("artifact index missing")
+
+          report = {
+              "step": "final-artifact-sha256",
+              "iso_name": iso_name,
+              "source_iso": source_iso,
+              "source_sha256": source_sha,
+              "downloaded_iso": downloaded_iso,
+              "downloaded_sha256": downloaded_sha,
+              "sidecar_sha256": sidecar_hashes,
+              "artifact_index_sha256": index_sha,
+              "findings": findings,
+              "overall": "PASS" if not findings else "FAIL",
+          }
+          output = Path("build/release/final-artifact-sha256.json")
+          output.parent.mkdir(parents=True, exist_ok=True)
+          output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print(f"final artifact SHA256 {report['overall']}: source={source_sha} downloaded={downloaded_sha}")
+          raise SystemExit(0 if not findings else 1)
+          PY
+
+      - name: Upload final artifact verification
+        if: ${{ success() && steps.release-secret-scan.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lxos-final-artifact-sha256-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            build/release/final-artifact-sha256.json
+            final-artifact/**/${{ needs.build-iso.outputs.iso_name }}.sha256
             !**/*.key
             !**/attestation*
             !**/.env*

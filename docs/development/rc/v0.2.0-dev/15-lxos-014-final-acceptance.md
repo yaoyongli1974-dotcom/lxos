@@ -1,0 +1,75 @@
+# LXOS-014 最终验收报告
+
+## 1. 基线与交付
+
+* 任务基线（任务书）：`b09d88f981a53f5c5231e5bb510f21bcade74e7c`（已过期）。
+* 真实基线 HEAD：`c09b876bacd070537c81e04ad91573c2841f2a60`（LXOS-013 云端 workflow 修复）。
+* 分支：`fix/lxos-014-environment-key-zero-access`（从真实基线创建，未覆盖后续提交）。
+* 本轮只处理四项遗留问题：密钥零访问、GitHub API 最小权限、修复后云端 Path A/B、最终 ISO SHA256。未重复开发 ISO 命名、Artifact Manifest、Release Gate 核心或 Secret Scanner。
+
+## 2. 修改文件与关键函数
+
+* `.github/workflows/iso-build.yml`
+  * `path-probe`、`release-gate`、带密钥的 `release-secret-scan` 均要求 `success() && steps.env-protection.outcome == 'success'`。
+  * 新增失败路径 `release-secret-scan-no-key`（`failure() && steps.env-protection.outcome != 'success'`），不注入验证密钥、不使用 `--secret-env`，输出中性报告 `upload-scan-release-no-key.json`。
+  * 上传 release 报告接受任一扫描报告；最终 ISO 上传仍要求带密钥扫描成功及所有门禁成功。
+  * 新增 `Download final artifact and verify SHA256`：下载 `needs.build-iso.outputs.final_artifact`，重算权威 ISO SHA256，与源 ISO、`.sha256` sidecar、`build/release/artifact-index.json` 比对，写入 `build/release/final-artifact-sha256.json`，不一致即非零失败。
+* `tests/build/test_ci_workflow.py`：新增 6 项零访问/失败扫描/最终 SHA256 测试，共 33 项通过。
+* `tools/environment_protection_verify.py`
+  * 新增脱敏 `api_permission_source`（`DEDICATED_READ_CREDENTIAL` / `DEFAULT_GITHUB_TOKEN`），优先使用 `GH_ENV_READ_TOKEN`。
+  * 新增顶层 `api_status`：`ok/401/403/404/timeout/malformed/unavailable`，纳入报告规范化哈希。
+  * 所有 API 错误状态均 NOT VERIFIED；403 既不 PASS 也不 FAIL；不记录 token 值、reviewer 身份或分支模式原文。
+* `tests/unit/test_environment_protection_verify.py`：新增 224 行测试，保留全部原测试；定向 68 项通过。
+
+## 3. 真实验证与质量门禁
+
+* `pytest -q` -> **523 passed**
+* `ruff check src tests tools` -> All checks passed
+* `ruff format --check src tests tools` -> 63 files already formatted
+* `mypy` -> Success, 25 source files
+* `tools/doc_check.py` -> Overall PASS
+* `tools/project_check.py` -> Overall PASS
+* 工作流 YAML 解析通过；Python 嵌入片段编译通过；无 `continue-on-error`、无 `|| true`。
+
+## 4. GitHub Environment API 与保护摘要
+
+真实 API 读取 `lxos-release-gate` 成功；当前配置含 `branch_policy`、`required_reviewers`、`wait_timer`，部署分支策略为自定义策略。之前 Wait timer 为 60 分钟导致旧 run 阻塞，现已调为 0。`Prevent self-review` 已按用户截图处于未勾选状态。
+
+`GH_ENV_READ_TOKEN` 专用最小读凭证尚未配置，因此 `api_permission_source` 实际操作为 `DEFAULT_GITHUB_TOKEN`。代码已支持专用读凭证，但平台侧未落地，故 API 最小权限闭环为 CONDITIONAL PASS。
+
+## 5. 密钥边界
+
+已审计 workflow/tool/tests 中所有 `LXOS_ATTESTATION_VERIFY_KEY` 引用。失败路径无密钥注入；所有注入密钥的步骤均显式要求环境保护验证成功；没有通过 job outputs、artifacts、cache、日志或命令行参数传递密钥；密钥暂存于 `$RUNNER_TEMP`，`umask` / `trap` / `chmod 600` 齐备。
+
+代码层面 ZERO_ACCESS_CODE_ACCEPTANCE 为 PASS；真实云端失败路径零访问仍待修复后真实 run 证明。
+
+## 6. 云端 Path A/B 与最终 SHA256 证据
+
+旧 run `46375671055`（commit `b09d88f`，修复前）静态检查通过，但 build-iso 在 `Resolve authoritative ISO name and path` 因 `ModuleNotFoundError: No module named 'lxos_meta'` 失败。根因是 workflow 的 Python one-liner 缺少 `PYTHONPATH=tools`，已在 LXOS-013 修复并提交 `c09b876`。本轮的零访问/最终 SHA256 代码尚未在真实云端 run 中执行。
+
+* 真实 Path A 证据（RELEASE_BLOCKED、非零、无最终 ISO 上传、失败路径无密钥）：**NOT VERIFIED**。
+* 真实 Path B 证据（RELEASE_READY、最终 ISO 上传、独立下载与 SHA256 一致）：**NOT VERIFIED**。
+* 最终 Artifact ID、下载结果、SHA256 一致性报告：**NOT VERIFIED**。
+
+需要在 `fix/lxos-014-environment-key-zero-access` 分支手动触发一次新的 ISO Build workflow，并上报新 Run ID/Attempt，才能采集上述证据。
+
+## 7. 最终状态
+
+| 项目 | 状态 |
+| --- | --- |
+| CODE_ACCEPTANCE | PASS |
+| ZERO_ACCESS_CODE_ACCEPTANCE | PASS |
+| API_PERMISSION_ACCEPTANCE | CONDITIONAL PASS |
+| CLOUD_PATH_A | NOT VERIFIED |
+| CLOUD_PATH_B | NOT VERIFIED |
+| FINAL_ISO_SHA256_CONSISTENCY | NOT VERIFIED |
+| OVERALL_RESULT | CONDITIONAL PASS |
+
+## 8. 发布建议与待办
+
+不建议合并或发布。待完成：
+
+1. 在分支 `fix/lxos-014-environment-key-zero-access` 手动触发一次全新 ISO Build workflow。
+2. 采集 Path A blocking 证据、Path B success 证据、unified gate report、最终 artifact ID 与下载后 SHA256。
+3. 如需 API 最小权限闭环 PASS，配置只读环境配置凭证 `GH_ENV_READ_TOKEN` 并复验。
+4. 用户此前在聊天中明文提供过 GitHub token，必须轮换/撤销；本报告和任何提交均不包含 token 或 secret 值。

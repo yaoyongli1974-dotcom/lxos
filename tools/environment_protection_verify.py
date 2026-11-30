@@ -44,6 +44,22 @@ DEFAULT_ENVIRONMENT = "lxos-release-gate"
 DEFAULT_WORKFLOW = ".github/workflows/iso-build.yml"
 DEFAULT_OUTPUT = "build/test/reports/environment-protection-verification.json"
 
+# Redacted labels: only the *kind* of credential is ever recorded, never its value.
+DEDICATED_READ_CREDENTIAL = "dedicated-read-credential"
+DEFAULT_GITHUB_TOKEN = "default-github-token"
+_PERMISSION_SOURCES = frozenset({DEDICATED_READ_CREDENTIAL, DEFAULT_GITHUB_TOKEN})
+
+# Fixed, safe api_status values and their equally fixed detail phrases.
+_API_STATUSES = frozenset({"ok", "401", "403", "404", "timeout", "malformed", "unavailable"})
+_API_ERROR_PHRASES = {
+    "401": "GitHub API returned HTTP 401 for the environment",
+    "403": "GitHub API returned HTTP 403 for the environment",
+    "404": "GitHub API returned HTTP 404 for the environment",
+    "timeout": "GitHub API request timed out",
+    "malformed": "GitHub API response was missing or malformed",
+    "unavailable": "GitHub API evidence unavailable",
+}
+
 _ERROR_KEYS = frozenset({"message", "documentation_url", "status", "error"})
 _JOB_RE = re.compile(r"^  ([A-Za-z0-9][A-Za-z0-9_-]*):\s*(?:#.*)?$")
 _BRANCH_KEYS = ("allowed_branches", "branches", "allowed_branch_names")
@@ -81,6 +97,17 @@ def _overall(checks: list[dict[str, str]]) -> str:
     return PASS
 
 
+def _permission_source() -> str:
+    """Return a redacted label for the credential used for API reads.
+
+    A dedicated minimal-read token is preferred; its *value* is never placed
+    in a report, a log line or a command-line argument.
+    """
+    if os.environ.get("GH_ENV_READ_TOKEN"):
+        return DEDICATED_READ_CREDENTIAL
+    return DEFAULT_GITHUB_TOKEN
+
+
 def _finish(
     checks: list[dict[str, str]],
     ref: str,
@@ -91,6 +118,8 @@ def _finish(
     commit: str | None = None,
     run_id: str | None = None,
     run_attempt: str | None = None,
+    api_permission_source: str | None = None,
+    api_status: str | None = None,
 ) -> dict[str, Any]:
     """Build the canonical report.
 
@@ -98,6 +127,12 @@ def _finish(
     workflow and run.  They are deliberately limited to public identifiers:
     no API payload, reviewer identity, token or raw error is ever recorded.
     """
+    source = (
+        api_permission_source
+        if api_permission_source in _PERMISSION_SOURCES
+        else _permission_source()
+    )
+    status = api_status if api_status in _API_STATUSES else "unavailable"
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "purpose": "read-only GitHub environment protection verification (no evidence, no PASS)",
@@ -108,6 +143,8 @@ def _finish(
         "commit": "" if commit is None else str(commit),
         "run_id": "" if run_id is None else str(run_id),
         "run_attempt": "" if run_attempt is None else str(run_attempt),
+        "api_permission_source": source,
+        "api_status": status,
         "checks": checks,
         "overall": _overall(checks),
     }
@@ -129,14 +166,54 @@ def _environment_object(document: dict[str, Any] | None) -> dict[str, Any] | Non
     return document
 
 
+def _classify_error_status(api_error: str | None) -> str:
+    """Map a classified error phrase to a fixed api_status value.
+
+    Only a small vocabulary of fixed phrases is ever interpreted; the raw
+    stderr/JSON is never recorded, echoed or used as a report value.
+    """
+    text = api_error or ""
+    if re.search(r"\b401\b", text):
+        return "401"
+    if re.search(r"\b403\b", text):
+        return "403"
+    if re.search(r"\b404\b", text):
+        return "404"
+    if re.search(r"timeout|timed[ -]?out|time[ -]?out|could not be completed", text, re.IGNORECASE):
+        return "timeout"
+    if re.search(
+        r"malformed|not valid json|invalid json|not an object|unreadable or invalid",
+        text,
+        re.IGNORECASE,
+    ):
+        return "malformed"
+    return "unavailable"
+
+
 def _api_error_detail(api_error: str | None) -> str:
     """Map an API error to a fixed phrase; the raw error is never recorded."""
-    text = api_error or ""
-    if re.search(r"\b404\b", text):
-        return "GitHub API returned HTTP 404 for the environment"
-    if re.search(r"\b403\b", text):
-        return "GitHub API returned HTTP 403 for the environment"
-    return "GitHub API evidence unavailable"
+    return _API_ERROR_PHRASES[_classify_error_status(api_error)]
+
+
+def _api_status(api_error: str | None, has_environment: bool) -> str:
+    """Return the fixed api_status describing this verification run."""
+    if api_error:
+        return _classify_error_status(api_error)
+    return "ok" if has_environment else "unavailable"
+
+
+def _has_reviewer_identity(entry: Any) -> bool:
+    """A usable reviewer must be a dict carrying a real id or login.
+
+    Anonymous, empty or non-dict entries never satisfy the reviewer rule.
+    """
+    if not isinstance(entry, dict):
+        return False
+    identifier = entry.get("id")
+    if identifier is not None and str(identifier).strip():
+        return True
+    login = entry.get("login")
+    return isinstance(login, str) and bool(login.strip())
 
 
 def _named_strings(value: Any) -> list[str]:
@@ -376,6 +453,8 @@ def verify_environment(
     run_id: str | None = None,
     run_attempt: str | None = None,
     workflow_path: str | Path | None = None,
+    api_permission_source: str | None = None,
+    api_status: str | None = None,
 ) -> dict[str, Any]:
     """Verify environment protection evidence; return a canonical report.
 
@@ -394,8 +473,18 @@ def verify_environment(
         "commit": commit,
         "run_id": run_id,
         "run_attempt": run_attempt,
+        "api_permission_source": api_permission_source,
+        "api_status": api_status,
     }
     environment_object = None if api_error else _environment_object(document)
+    # A classified API problem is always NOT_VERIFIED (never PASS, never FAIL):
+    # it is a missing-evidence/platform blocker, not a protection verdict.
+    status = (
+        api_status
+        if api_status in _API_STATUSES
+        else _api_status(api_error, environment_object is not None)
+    )
+    bindings["api_status"] = status
     if environment_object is None:
         checks = [
             _check(
@@ -431,12 +520,7 @@ def verify_environment(
                 continue
             entries = rule.get("reviewers")
             if isinstance(entries, list):
-                reviewers.extend(
-                    entry
-                    for entry in entries
-                    if isinstance(entry, dict)
-                    and (entry.get("id") is not None or str(entry.get("login") or "").strip())
-                )
+                reviewers.extend(entry for entry in entries if _has_reviewer_identity(entry))
     checks.append(
         _check(
             "required_reviewers",
@@ -497,9 +581,19 @@ def _fetch_gh_environment(repo: str, environment: str) -> tuple[dict[str, Any] |
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", environment):
         return None, "invalid environment argument"
     command = ["gh", "api", f"repos/{repo}/environments/{environment}"]
+    # Prefer a dedicated minimal-read credential.  It travels only through the
+    # child process environment: never through argv, stdout, stderr or a report.
+    child_env = os.environ.copy()
+    dedicated_token = os.environ.get("GH_ENV_READ_TOKEN")
+    if dedicated_token:
+        child_env["GH_TOKEN"] = dedicated_token
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=30, env=child_env
+        )
+    except subprocess.TimeoutExpired:
+        return None, "GitHub API request timed out"
+    except OSError:
         return None, "GitHub API request could not be completed"
     if result.returncode != 0:
         # stderr/stdout may contain credentials in an error message: classify only.
@@ -507,6 +601,8 @@ def _fetch_gh_environment(repo: str, environment: str) -> tuple[dict[str, Any] |
             return None, "HTTP 404 Not Found"
         if re.search(r"\b403\b", result.stderr):
             return None, "HTTP 403 Forbidden"
+        if re.search(r"\b401\b", result.stderr):
+            return None, "HTTP 401 Unauthorized"
         return None, f"GitHub API request failed (exit {result.returncode})"
     try:
         document = json.loads(result.stdout)
@@ -577,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
         commit=args.commit,
         run_id=args.run_id,
         run_attempt=args.run_attempt,
+        api_permission_source=_permission_source(),
     )
 
     try:
