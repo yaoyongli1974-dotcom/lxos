@@ -92,7 +92,7 @@ def test_unsupported_live_build_flags_are_conditional() -> None:
 def test_debian_mode_is_locked_and_explicit() -> None:
     text = AUTO_CONFIG.read_text(encoding="utf-8")
     assert 'MODE="debian"' in text
-    assert '--mode=${MODE}' in text
+    assert "--mode=${MODE}" in text
     assert 'lb_supports_option "--mode"' in text
 
 
@@ -107,3 +107,17 @@ def test_linux_packages_flag_is_explicit_and_conditional() -> None:
     text = AUTO_CONFIG.read_text(encoding="utf-8")
     assert 'if lb_supports_option "--linux-packages"' in text
     assert 'LB_ARGS+=("--linux-packages=linux-image")' in text
+
+
+def test_security_suite_uses_explicit_debian_security_list() -> None:
+    text = AUTO_CONFIG.read_text(encoding="utf-8")
+    assert '"--security=false"' in text
+    assert '"--security=true"' not in text
+    security_list = (
+        ROOT / "config" / "live-build" / "config" / "archives" / "lxos-security.list.chroot"
+    )
+    assert security_list.is_file()
+    content = security_list.read_text(encoding="utf-8")
+    assert "@DISTRIBUTION@-security" in content
+    assert "@ARCHIVE_AREAS@" in content
+    assert "trixie/updates" not in content

@@ -139,3 +139,11 @@ Run ID `46420406109`（workflow_dispatch，attempt 1，commit `145592fc591e9fc78
 修复：`config/live-build/auto/config` 增加锁定 `MODE="debian"`，并在 `lb_supports_option "--mode"` 时显式追加 `--mode=${MODE}`，不降低任何构建或验证门禁。新增 `tests/build/test_build_config.py::test_debian_mode_is_locked_and_explicit`。全量门禁：pytest 530 passed，ruff check/format PASS，mypy Success (25 files)，doc-check PASS，project-check PASS。
 
 云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。
+
+### 6g 云端 run #10 的失败与修复（真实证据）
+
+Run ID `46432218107`（workflow_dispatch，attempt 1，commit `5b896113f2b1fb48ab8d638f20afb229e6b45b49`，created 2026-11-30T13:48:50Z）整体 FAILURE。static-check SUCCESS；build-iso job `141894864092` 在步骤 1–11（含 `Real live-build configuration check`、`Freeze source identity`、`Capture typed build environment schema`、`build_execution_verification` 正确 start/PASS）全部 SUCCESS 后，`Build ISO` 失败。任务日志显示根因：`E: The repository 'http://security.debian.org/debian-security trixie/updates Release' does not have a Release file.`，即云端旧版 live-build `3.0~a57-1` 为 Debian trixie 生成了错误的 security suite `trixie/updates`，而正确 suite 应为 `trixie-security`。
+
+修复：`config/live-build/auto/config` 改用 `--security=false` 关闭旧版 live-build 的错误默认 security 行；新增 `config/live-build/config/archives/lxos-security.list.chroot`，显式写入 `deb http://security.debian.org/debian-security @DISTRIBUTION@-security @ARCHIVE_AREAS@`（及 deb-src），在任何 live-build 版本下都使用正确的 `trixie-security` suite，不降低安全更新门禁。新增 `tests/build/test_build_config.py::test_security_suite_uses_explicit_debian_security_list`，断言 `--security=false`、禁用 `--security=true`、自定义 security list 使用 `@DISTRIBUTION@-security` 且无 `trixie/updates`。全量门禁：pytest 531 passed，ruff check/format PASS，mypy Success (25 files)，doc-check PASS，project-check PASS。
+
+云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。
