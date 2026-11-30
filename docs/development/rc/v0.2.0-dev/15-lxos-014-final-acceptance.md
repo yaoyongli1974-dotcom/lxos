@@ -123,3 +123,11 @@ Fixes applied locally and covered by regression tests:
 
 Full gates after these fixes: `pytest -q` 528 passed, ruff check/format clean, mypy Success (25 files), doc-check PASS, project-check PASS. Real cloud Path A/B and final ISO SHA256 remain NOT VERIFIED until a fresh run on the new commit is completed.
 
+
+### 6e 云端 run #8 的失败与修复（真实证据）
+
+Run ID `46416495144`（workflow_dispatch，attempt 1，commit `bbf34a748b765aeacb951705dcc20e166dfb8c81`，created 2026-11-30T12:13:11Z）整体 FAILURE。static-check SUCCESS；build-iso job `141840568340` 在步骤 1–11（含 `Real live-build configuration check`、`Freeze source identity`、`Capture typed build environment schema`）全部 SUCCESS 后，`Build ISO` 失败。任务日志显示根因：`E: debian-installer flavour none not supported.`，即云端 live-build `3.0~a57-1` 不接受 `--debian-installer=none`，而本地新版 live-build 接受。
+
+修复：`config/live-build/auto/config` 将 `--debian-installer` 改为条件式——仅当 `lb config --help` 声明支持 `none` 时追加 `--debian-installer=${DEBIAN_INSTALLER}`，否则追加 `--debian-installer=false`，不降低安装门禁。新增 `tests/build/test_build_config.py::test_debian_installer_flavour_has_compatible_fallback`。全量门禁：pytest 529 passed，ruff check PASS，mypy 25 files PASS，doc-check/project-check PASS。
+
+云端 Path A / Path B / 最终 Artifact SHA256 仍为 NOT VERIFIED，等待在修复后的新提交上重新手动触发。

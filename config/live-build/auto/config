@@ -141,7 +141,6 @@ declare -a LB_ARGS=(
     "--apt-recommends=true"
     "--apt-indices=true"
     "--archive-areas=${ARCHIVE_AREAS}"
-    "--debian-installer=${DEBIAN_INSTALLER}"
     "--source=${SOURCE}"
     "--firmware-chroot=false"
     "--firmware-binary=false"
@@ -184,6 +183,11 @@ if lb_supports_option "--image-name"; then
     LB_ARGS+=("--image-name=${LXOS_ISO_BASENAME}")
 fi
 
+if lb config --help 2>&1 | grep -Eq -- '--debian-installer[[:space:]]+\[[^]]*none'; then
+    LB_ARGS+=("--debian-installer=${DEBIAN_INSTALLER}")
+else
+    LB_ARGS+=("--debian-installer=false")
+fi
 if lb_supports_option "--linux-packages"; then
     LB_ARGS+=("--linux-packages=linux-image")
 fi
