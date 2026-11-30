@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 import build_execution_evidence as bee
-import lxos_meta
 
 RELEASE_READY = "RELEASE_READY"
 RELEASE_BLOCKED = "RELEASE_BLOCKED"
@@ -32,6 +31,17 @@ BLOCKED = "BLOCKED"
 INVALID_EVIDENCE = "INVALID_EVIDENCE"
 INDEPENDENCE_VERIFIED = "INDEPENDENCE_VERIFIED"
 REPRO_VERDICTS = {"BYTE_REPRODUCIBLE", "FUNCTIONALLY_REPRODUCIBLE"}
+
+# Worktree evaluation modes.  "auto" keeps the historical CLI behaviour (git
+# status in --root).  "isolated" is only for callers that supply a real,
+# separately created git worktree via --verification-root; it never accepts a
+# boolean bypass or a directory that lacks git metadata.
+WORKTREE_AUTO = "auto"
+WORKTREE_ISOLATED = "isolated"
+WORKTREE_EXPECTATIONS = (WORKTREE_AUTO, WORKTREE_ISOLATED)
+# Only the untracked evidence directory copied into an isolated worktree is
+# excluded from the cleanliness check; every other change still blocks.
+DEFAULT_EVIDENCE_PREFIX = "build/"
 
 # Canonical identity field -> accepted source document keys (case-insensitive).
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
@@ -140,16 +150,63 @@ def _file_sha256(path: Path | None) -> str:
     return digest.hexdigest()
 
 
-def _git_dirty(root: Path) -> str:
+def _git_text(root: Path, *args: str) -> str:
+    """Return git stdout for a read-only command, or "" when it cannot be trusted."""
+    try:
+        proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+    except OSError:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_status(root: Path, *, evidence_prefix: str = "") -> tuple[str, int]:
+    """Return (clean|dirty|unknown, number of unexpected status entries).
+
+    ``evidence_prefix`` is only meaningful for an explicitly declared isolated
+    verification worktree.  It suppresses the single collapsed untracked entry
+    for the evidence copy (``?? build/``); tracked modifications and every
+    other untracked path remain decisive.
+    """
     try:
         proc = subprocess.run(
             ["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, check=False
         )
     except OSError:
-        return "unknown"
+        return "unknown", 0
     if proc.returncode != 0:
-        return "unknown"
-    return "dirty" if proc.stdout.strip() else "clean"
+        return "unknown", 0
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if evidence_prefix:
+        directory = evidence_prefix.strip("/")
+        ignored = {f"?? {directory}", f"?? {directory}/"}
+        lines = [line for line in lines if line not in ignored]
+    return ("dirty" if lines else "clean"), len(lines)
+
+
+def _git_dirty(root: Path) -> str:
+    return _git_status(root)[0]
+
+
+def _validated_worktree_head(root: Path, expected_commit: str) -> tuple[str, str, str]:
+    """Validate a real git worktree and return (HEAD, head_problem, binding_problem).
+
+    A plain directory, a git repository subdirectory, or a tree without a
+    resolvable HEAD is reported as a problem; none of them can produce PASS.
+    """
+    if not ((root / ".git").is_file() or (root / ".git").is_dir()):
+        return "", "verification root has no .git file or directory", ""
+    if _git_text(root, "rev-parse", "--is-inside-work-tree") != "true":
+        return "", "verification root is not a git worktree", ""
+    top = _git_text(root, "rev-parse", "--show-toplevel")
+    if not top or Path(top).resolve() != root.resolve():
+        return "", "verification root is not the top level of a git worktree", ""
+    head = _git_text(root, "rev-parse", "HEAD")
+    if len(head) not in (40, 64) or any(char not in "0123456789abcdef" for char in head):
+        return "", "verification worktree has no resolvable HEAD commit", ""
+    binding = ""
+    if expected_commit and head != expected_commit:
+        binding = f"verification worktree HEAD {head} is not the expected {expected_commit}"
+    return head, "", binding
 
 
 def _normalize_status(raw: object) -> str:
@@ -208,9 +265,22 @@ def evaluate_gate(
     attestation_key_problem: str | None = None,
     expected_commit: str | None = None,
     expected_workflow: str | None = None,
+    verification_root: Path | None = None,
+    worktree_expectation: str = WORKTREE_AUTO,
+    verification_evidence_prefix: str = DEFAULT_EVIDENCE_PREFIX,
 ) -> dict[str, Any]:
-    """Combine evidence into one fail-closed release decision."""
+    """Combine evidence into one fail-closed release decision.
+
+    ``verification_root`` and ``worktree_expectation`` are an explicit,
+    auditable contract for isolated callers such as the dual-path probe.  In
+    ``WORKTREE_ISOLATED`` mode the gate validates that the supplied root is a
+    real git worktree at the expected commit and checks *its* cleanliness.  The
+    default ``WORKTREE_AUTO`` mode ignores both arguments and keeps the normal
+    CLI behaviour of checking ``root``.  There is no boolean bypass: a missing,
+    invalid, or dirty verification worktree can never yield PASS.
+    """
     root = Path(root)
+    verification_root = Path(verification_root) if verification_root is not None else None
     checks: list[GateCheck] = []
 
     def add(
@@ -732,18 +802,93 @@ def evaluate_gate(
         )
 
     # 10. Repository must be committed and clean when the gate is evaluated.
-    dirty = _git_dirty(root)
-    if dirty == "clean":
-        add("worktree", "Committed working tree", PASS, "no uncommitted source changes")
-    elif dirty == "dirty":
+    worktree_head = ""
+    if worktree_expectation == WORKTREE_AUTO:
+        dirty = _git_dirty(root)
+        if dirty == "clean":
+            add("worktree", "Committed working tree", PASS, "no uncommitted source changes")
+        elif dirty == "dirty":
+            add(
+                "worktree",
+                "Committed working tree",
+                FAIL,
+                "release cannot be evaluated from a dirty working tree",
+            )
+        else:
+            add("worktree", "Committed working tree", NOT_VERIFIED, "git status unavailable")
+    elif worktree_expectation != WORKTREE_ISOLATED:
         add(
             "worktree",
             "Committed working tree",
             FAIL,
-            "release cannot be evaluated from a dirty working tree",
+            f"unsupported worktree expectation: {worktree_expectation}",
+            "auto|isolated",
+            str(worktree_expectation),
+        )
+    elif verification_root is None:
+        add(
+            "worktree",
+            "Committed working tree",
+            FAIL,
+            "isolated worktree expectation requires an explicit verification_root",
+            "real git worktree",
+            "absent",
         )
     else:
-        add("worktree", "Committed working tree", NOT_VERIFIED, "git status unavailable")
+        worktree_head, head_problem, binding_problem = _validated_worktree_head(
+            verification_root, expected_commit or anchor.get("commit", "")
+        )
+        if head_problem:
+            add(
+                "worktree",
+                "Committed working tree",
+                NOT_VERIFIED,
+                head_problem,
+                "real git worktree with HEAD",
+                "unavailable",
+            )
+        elif binding_problem:
+            add(
+                "worktree",
+                "Committed working tree",
+                FAIL,
+                binding_problem,
+                expected_commit or anchor.get("commit", ""),
+                worktree_head,
+            )
+        else:
+            dirty, unexpected = _git_status(
+                verification_root, evidence_prefix=verification_evidence_prefix
+            )
+            if dirty == "clean":
+                add(
+                    "worktree",
+                    "Committed working tree",
+                    PASS,
+                    "isolated verification worktree is a real git worktree at the expected "
+                    "commit with no unexpected changes"
+                    + (
+                        f" (the untracked {verification_evidence_prefix} evidence copy is excluded)"
+                        if verification_evidence_prefix
+                        else ""
+                    ),
+                )
+            elif dirty == "dirty":
+                add(
+                    "worktree",
+                    "Committed working tree",
+                    FAIL,
+                    f"isolated verification worktree has {unexpected} unexpected change(s)",
+                    "clean worktree",
+                    f"dirty ({unexpected} entries)",
+                )
+            else:
+                add(
+                    "worktree",
+                    "Committed working tree",
+                    NOT_VERIFIED,
+                    "git status unavailable for the isolated verification worktree",
+                )
 
     if any(check.status == FAIL for check in checks):
         overall = RELEASE_BLOCKED
@@ -760,6 +905,12 @@ def evaluate_gate(
         "trust_boundaries": bee.TRUST_BOUNDARIES,
         "expected_commit": expected_commit or "",
         "expected_workflow": expected_workflow or "",
+        "worktree_expectation": worktree_expectation,
+        "verification_root": str(verification_root) if verification_root else "",
+        "verification_head": worktree_head,
+        "verification_evidence_prefix": (
+            verification_evidence_prefix if worktree_expectation == WORKTREE_ISOLATED else ""
+        ),
         "checks": [check.as_dict() for check in checks],
         "blocked_checks": [c.check_id for c in checks if c.status == FAIL],
         "unverified_checks": [c.check_id for c in checks if c.status == NOT_VERIFIED],
@@ -802,6 +953,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="independent verification key supplied only to the release-gate job",
     )
+    parser.add_argument(
+        "--verification-root",
+        type=Path,
+        default=None,
+        help="real git worktree whose clean status is checked in isolated mode",
+    )
+    parser.add_argument(
+        "--worktree-expectation",
+        choices=WORKTREE_EXPECTATIONS,
+        default=WORKTREE_AUTO,
+        help="auto checks --root (CLI default); isolated requires --verification-root",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
     paths: dict[str, Path | None] = {key: getattr(args, key) for key in EVIDENCE_DEFAULTS}
@@ -809,10 +972,8 @@ def main(argv: list[str] | None = None) -> int:
     for key in EVIDENCE_DEFAULTS:
         if paths[key] is None and (root / EVIDENCE_DEFAULTS[key]).is_file():
             paths[key] = root / EVIDENCE_DEFAULTS[key]
-    if paths["iso"] is None:
-        default_iso = root / "build" / "iso" / lxos_meta.iso_filename(root)
-        if default_iso.is_file():
-            paths["iso"] = default_iso
+    # No implicit ISO discovery: an ISO that was not named explicitly cannot be
+    # bound to the frozen evidence hash, so it stays NOT_VERIFIED.
     attestation_key: bytes | None = None
     attestation_key_problem: str | None = None
     if args.attestation_key:
@@ -828,6 +989,8 @@ def main(argv: list[str] | None = None) -> int:
         attestation_key_problem=attestation_key_problem,
         expected_commit=args.expected_commit,
         expected_workflow=args.expected_workflow,
+        verification_root=args.verification_root,
+        worktree_expectation=args.worktree_expectation,
     )
     output = args.output or root / "build" / "release" / "release-gate.json"
     output.parent.mkdir(parents=True, exist_ok=True)

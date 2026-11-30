@@ -146,6 +146,47 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
     return root, paths
 
 
+def _replace_commit(node: Any, old: str, new: str) -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, str) and value == old:
+                node[key] = new
+            else:
+                _replace_commit(value, old, new)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            if isinstance(value, str) and value == old:
+                node[index] = new
+            else:
+                _replace_commit(value, old, new)
+
+
+def _rebind_paths(paths: dict[str, Path], commit: str) -> None:
+    """Bind a fixture to a real git HEAD so isolated worktree checks can pass."""
+    for path in paths.values():
+        if path.suffix != ".json":
+            continue
+        document = _load(path)
+        _replace_commit(document, BASE_IDENTITY["commit"], commit)
+        if "platform_attestation" in document:
+            document["platform_attestation"] = bee.sign_platform_attestation(document, key=TEST_KEY)
+        _write(path, document)
+
+
+def _worktree(
+    root: Path, tmp_path: Path, *, name: str = "wt", rev: str = "HEAD"
+) -> tuple[Path, str]:
+    worktree = tmp_path / name
+    _git("worktree", "add", "--detach", str(worktree), rev, cwd=root)
+    head = subprocess.run(
+        ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return worktree, head
+
+
 def _evaluate(
     root: Path, paths: dict[str, Path], *, key: bytes | None = TEST_KEY
 ) -> dict[str, Any]:
@@ -473,3 +514,213 @@ def test_attestation_scope_is_explicitly_disclosed(tmp_path: Path) -> None:
     scope = result["attestation_scope"]
     assert scope["proves"]
     assert scope["does_not_prove"]
+
+
+# --- LXOS-012 TASK-1: explicit isolated worktree verification ---
+
+
+def test_isolated_worktree_reaches_ready(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    worktree, head = _worktree(root, tmp_path)
+    _rebind_paths(paths, head)
+    report = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit=head,
+        expected_workflow=BASE_IDENTITY["workflow"],
+        verification_root=worktree,
+        worktree_expectation=rg.WORKTREE_ISOLATED,
+    )
+    assert report["overall"] == rg.RELEASE_READY
+    assert report["worktree_expectation"] == rg.WORKTREE_ISOLATED
+    assert report["verification_head"] == head
+    assert any(
+        check["check_id"] == "release.worktree" and check["status"] == rg.PASS
+        for check in report["checks"]
+    )
+
+
+def test_isolated_dirty_worktree_blocks(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    worktree, head = _worktree(root, tmp_path)
+    _rebind_paths(paths, head)
+    (worktree / "uncommitted.txt").write_text("new file\n", encoding="utf-8")
+    report = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit=head,
+        expected_workflow=BASE_IDENTITY["workflow"],
+        verification_root=worktree,
+        worktree_expectation=rg.WORKTREE_ISOLATED,
+    )
+    assert report["overall"] == rg.RELEASE_BLOCKED
+    assert "release.worktree" in report["blocked_checks"]
+
+
+def test_isolated_worktree_without_git_metadata_is_not_verified(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    plain_directory = tmp_path / "plain-directory"
+    plain_directory.mkdir()
+    report = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit=BASE_IDENTITY["commit"],
+        expected_workflow=BASE_IDENTITY["workflow"],
+        verification_root=plain_directory,
+        worktree_expectation=rg.WORKTREE_ISOLATED,
+    )
+    assert report["overall"] == rg.RELEASE_NOT_VERIFIED
+    assert "release.worktree" in report["unverified_checks"]
+
+
+def test_isolated_worktree_at_wrong_commit_blocks(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    _git("commit", "-q", "--allow-empty", "-m", "second", cwd=root)
+    head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    worktree, worktree_head = _worktree(root, tmp_path, rev="HEAD~1")
+    _rebind_paths(paths, head)
+    assert worktree_head != head
+    report = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit=head,
+        expected_workflow=BASE_IDENTITY["workflow"],
+        verification_root=worktree,
+        worktree_expectation=rg.WORKTREE_ISOLATED,
+    )
+    assert report["overall"] == rg.RELEASE_BLOCKED
+    assert "release.worktree" in report["blocked_checks"]
+
+
+def test_isolated_expectation_requires_verification_root(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    report = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit=BASE_IDENTITY["commit"],
+        expected_workflow=BASE_IDENTITY["workflow"],
+        worktree_expectation=rg.WORKTREE_ISOLATED,
+    )
+    assert report["overall"] == rg.RELEASE_BLOCKED
+    assert "release.worktree" in report["blocked_checks"]
+
+
+def test_unsupported_worktree_expectation_blocks(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    report = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit=BASE_IDENTITY["commit"],
+        expected_workflow=BASE_IDENTITY["workflow"],
+        worktree_expectation="bypass",
+    )
+    assert report["overall"] == rg.RELEASE_BLOCKED
+    assert "release.worktree" in report["blocked_checks"]
+
+
+def test_auto_mode_keeps_original_root_check(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    worktree, _head = _worktree(root, tmp_path)
+    (worktree / "uncommitted.txt").write_text("new file\n", encoding="utf-8")
+    report = rg.evaluate_gate(  # type: ignore[arg-type]
+        root,
+        paths=paths,
+        attestation_key=TEST_KEY,
+        expected_commit=BASE_IDENTITY["commit"],
+        expected_workflow=BASE_IDENTITY["workflow"],
+        verification_root=worktree,
+        worktree_expectation=rg.WORKTREE_AUTO,
+    )
+    assert report["overall"] == rg.RELEASE_READY
+    assert report["verification_root"] == str(worktree)
+    assert report["verification_head"] == ""
+
+
+def test_cli_isolated_worktree_reaches_ready(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    worktree, head = _worktree(root, tmp_path)
+    _rebind_paths(paths, head)
+    key_file = tmp_path / "verify.key"
+    key_file.write_bytes(TEST_KEY)
+    key_file.chmod(0o600)
+    output = tmp_path / "isolated-gate.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--root",
+            str(worktree),
+            "--verification-root",
+            str(worktree),
+            "--worktree-expectation",
+            rg.WORKTREE_ISOLATED,
+            "--attestation-key",
+            str(key_file),
+            "--expected-commit",
+            head,
+            "--expected-workflow",
+            BASE_IDENTITY["workflow"],
+            "--output",
+            str(output),
+            *[
+                flag
+                for key, path in paths.items()
+                for flag in (f"--{key.replace('_', '-')}", str(path))
+            ],
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    report = _load(output)
+    assert report["overall"] == rg.RELEASE_READY
+    assert report["verification_head"] == head
+
+
+def test_cli_without_explicit_iso_stays_not_verified(tmp_path: Path) -> None:
+    root, paths = _fixture(tmp_path)
+    key_file = tmp_path / "verify.key"
+    key_file.write_bytes(TEST_KEY)
+    key_file.chmod(0o600)
+    output = tmp_path / "no-iso-gate.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--root",
+            str(root),
+            "--attestation-key",
+            str(key_file),
+            "--expected-commit",
+            BASE_IDENTITY["commit"],
+            "--expected-workflow",
+            BASE_IDENTITY["workflow"],
+            "--output",
+            str(output),
+            *[
+                flag
+                for key, path in paths.items()
+                if key != "iso"
+                for flag in (f"--{key.replace('_', '-')}", str(path))
+            ],
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    report = _load(output)
+    assert report["overall"] == rg.RELEASE_NOT_VERIFIED
+    assert "release.iso_hash" in report["unverified_checks"]

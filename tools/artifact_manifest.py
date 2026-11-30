@@ -30,6 +30,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from boot_status import FAIL, NOT_VERIFIED, PASS, Record, evaluate
+from lxos_meta import MetadataError, iso_filename_for, resolve_single_iso
 
 SCHEMA_VERSION = 1
 LAYOUT = "build-prefix-stripped"
@@ -214,6 +215,19 @@ def create_index(
                 continue
             files[relative] = {"path": relative, "sha256": digest, "size": info.st_size}
 
+    # ISO identity is authoritative: exactly one ISO, at the canonical name.
+    # There is no fallback to any other ISO that happens to match a glob.
+    try:
+        authoritative_iso = iso_filename_for(identity.version, architecture=identity.architecture)
+    except MetadataError as exc:
+        raise ManifestError(f"cannot derive authoritative ISO name: {exc}") from exc
+    authoritative_key = f"iso/{authoritative_iso}"
+    iso_keys = sorted(key for key in files if key.lower().endswith(".iso"))
+    if len(iso_keys) != 1 or iso_keys[0] != authoritative_key:
+        errors.append(
+            f"expected exactly one authoritative ISO {authoritative_key!r}, found {iso_keys}"
+        )
+
     if errors:
         raise ManifestError("; ".join(errors[:_MAX_DETAIL_PATHS]))
 
@@ -330,63 +344,108 @@ def _read_sidecar(path: Path) -> str:
 
 
 def _check_expected_iso(
+    root: Path,
     build_dir: Path,
     entries: list[dict[str, Any]],
-    expected_iso: Path,
+    identity: Identity,
+    expected_iso: Path | str | None,
     add: Callable[[str, str, str], None],
 ) -> None:
-    """Cross-check the indexed ISO hash against the file, sidecar and info."""
-    requested = Path(expected_iso)
+    """Cross-check the authoritative ISO identity across index, disk and evidence.
+
+    The ISO name is derived from the run identity, never from a glob match.
+    An explicit ``--expected-iso`` is accepted only when it normalises to that
+    exact name inside ``build/iso/``; there is no fallback to another file.
+    """
+    try:
+        authoritative = iso_filename_for(identity.version, architecture=identity.architecture)
+    except MetadataError as exc:
+        add("expected_iso", FAIL, f"cannot derive authoritative ISO name: {exc}")
+        return
+    authoritative_rel = f"iso/{authoritative}"
+
+    requested = Path(expected_iso) if expected_iso is not None else build_dir / authoritative_rel
     iso_path_arg = requested
+    declared_name = ""
     if requested.name.endswith(".sha256"):
         iso_path_arg = requested.with_name(requested.name[: -len(".sha256")])
     elif requested.suffix.lower() == ".json":
-        filename = ""
-        if _is_regular(requested) and not requested.is_symlink():
+        if not requested.is_symlink() and _is_regular(requested):
             try:
                 info = json.loads(requested.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 info = {}
             if isinstance(info, dict):
-                filename = _text(info.get("iso_filename"))
-        iso_path_arg = requested.with_name(filename) if filename else requested
+                declared_name = _text(info.get("iso_filename"))
+        iso_path_arg = requested.with_name(declared_name) if declared_name else requested
 
-    iso_rel = _expected_iso_rel(build_dir, iso_path_arg)
-    if iso_rel is None:
+    # A bare filename was historically accepted; resolve it to build/iso/.
+    if iso_path_arg.parent == Path("."):
+        iso_path_arg = build_dir / "iso" / iso_path_arg.name
+
+    normalised = _expected_iso_rel(build_dir, iso_path_arg)
+    if normalised is None:
         add("expected_iso", FAIL, "expected ISO path is outside the build directory")
         return
-    candidates = [entry for entry in entries if entry["path"].lower().endswith(".iso")]
-    named = [entry for entry in candidates if entry["path"] == iso_rel]
-    if named:
-        candidates = named
-    else:
-        by_name = [
-            entry
-            for entry in candidates
-            if PurePosixPath(entry["path"]).name == PurePosixPath(iso_rel).name
-        ]
-        if by_name:
-            candidates = by_name
-    if len(candidates) != 1:
-        add("expected_iso", FAIL, "expected ISO does not identify exactly one indexed ISO")
+    if normalised != authoritative_rel or (declared_name and declared_name != authoritative):
+        add(
+            "expected_iso",
+            FAIL,
+            f"expected ISO {normalised!r} does not match authoritative name {authoritative_rel!r}",
+        )
         return
-    target = candidates[0]
+
+    iso_entries = [
+        entry for entry in entries if PurePosixPath(entry["path"]).name.lower().endswith(".iso")
+    ]
+    if len(iso_entries) != 1:
+        add(
+            "expected_iso",
+            FAIL,
+            f"expected exactly one indexed ISO, found {len(iso_entries)}",
+        )
+        return
+    target = iso_entries[0]
+    if target["path"] != authoritative_rel:
+        add(
+            "expected_iso",
+            FAIL,
+            f"indexed ISO {target['path']!r} does not match authoritative name "
+            f"{authoritative_rel!r}",
+        )
+        return
     indexed_hash = _text(target["sha256"]).lower()
 
-    iso_file = build_dir / target["path"]
+    # Strict on-disk resolution: no symlinks, no duplicates, no other name.
+    try:
+        iso_file = resolve_single_iso(
+            root,
+            explicit_name=authoritative,
+            iso_dir=build_dir / "iso",
+            version=identity.version,
+            architecture=identity.architecture,
+        )
+    except (MetadataError, OSError, ValueError) as exc:
+        add("expected_iso", FAIL, f"authoritative ISO cannot be resolved: {exc}")
+        return
+
     evidence: dict[str, str] = {}
-    if not iso_file.is_symlink() and _is_regular(iso_file):
-        with contextlib.suppress(OSError):
-            evidence["iso_file"] = _sha256_file(iso_file).lower()
+    with contextlib.suppress(OSError):
+        evidence["iso_file"] = _sha256_file(iso_file).lower()
     sidecar = Path(str(iso_file) + ".sha256")
-    if not sidecar.is_symlink() and _is_regular(sidecar):
+    if sidecar.is_symlink():
+        add("expected_iso", FAIL, "ISO sidecar is a symlink")
+        return
+    if _is_regular(sidecar):
         sidecar_hash = _read_sidecar(sidecar).lower()
-        if sidecar_hash:
-            evidence["iso_sidecar"] = sidecar_hash
+        if not sidecar_hash:
+            add("expected_iso", FAIL, "ISO sidecar has no SHA256")
+            return
+        evidence["iso_sidecar"] = sidecar_hash
+
     for info_path in (
         iso_file.parent / "build-info.json",
         build_dir / "iso" / "build-info.json",
-        requested,
     ):
         if info_path.suffix.lower() != ".json" or info_path.is_symlink():
             continue
@@ -397,9 +456,22 @@ def _check_expected_iso(
             evidence[f"build_info:{_relative_key(info_path, build_dir) or info_path.name}"] = (
                 info_hash
             )
+        try:
+            info_doc = json.loads(info_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            info_doc = {}
+        if isinstance(info_doc, dict):
+            info_name = _text(info_doc.get("iso_filename"))
+            if info_name and info_name != authoritative:
+                add(
+                    "expected_iso",
+                    FAIL,
+                    f"build-info ISO name {info_name!r} does not match {authoritative!r}",
+                )
+                return
 
     if not evidence:
-        add("expected_iso", NOT_VERIFIED, "no ISO file, sidecar or build-info hash available")
+        add("expected_iso", FAIL, "no ISO file hash available")
     elif all(value == indexed_hash for value in evidence.values()):
         add("expected_iso", PASS, f"ISO hash agrees with {len(evidence)} evidence source(s)")
     else:
@@ -556,8 +628,7 @@ def verify_index(
         else:
             add("unexpected_files", PASS, "no unindexed regular files under build/")
 
-        if expected_iso is not None:
-            _check_expected_iso(build_dir, entries, Path(expected_iso), add)
+        _check_expected_iso(root_resolved, build_dir, entries, identity, expected_iso, add)
 
     required = [record.name for record in checks]
     overall = evaluate(checks, required)

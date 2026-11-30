@@ -149,6 +149,8 @@ jobs:
       date: ${{ steps.meta.outputs.date }}
       evidence_artifact: ${{ steps.meta.outputs.evidence_artifact }}
       final_artifact: ${{ steps.meta.outputs.final_artifact }}
+      iso_name: ${{ steps.iso-path.outputs.name }}
+      iso_path: ${{ steps.iso-path.outputs.path }}
 
     steps:
       - name: Checkout
@@ -191,6 +193,17 @@ jobs:
             echo "evidence_artifact=lxos-evidence-${VERSION}-amd64-${SHORT}-${DATE}-r${{ github.run_id }}-a${{ github.run_attempt }}"
             echo "final_artifact=lxos-${VERSION}-amd64-${SHORT}-${DATE}-r${{ github.run_id }}-a${{ github.run_attempt }}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve authoritative ISO name and path
+        id: iso-path
+        run: |
+          set -euo pipefail
+          NAME=$(python -c "from pathlib import Path; from lxos_meta import iso_filename; print(iso_filename(Path('.')))")
+          {
+            echo "name=$NAME"
+            echo "path=build/iso/$NAME"
+          } >> "$GITHUB_OUTPUT"
+          echo "authoritative ISO: $NAME"
 
       - name: Download static stage evidence
         uses: actions/download-artifact@v4
@@ -787,8 +800,8 @@ jobs:
               if [ -f "$file" ] && [ ! -L "$file" ]; then FILES+=("$file"); fi
             done
           done <<'PATTERNS'
-          iso/*.iso
-          iso/*.sha256
+          iso/${{ steps.iso-path.outputs.name }}
+          iso/${{ steps.iso-path.outputs.name }}.sha256
           iso/build-info.json
           iso/package-manifest.json
           iso/package-manifest.txt
@@ -844,10 +857,10 @@ jobs:
         if: ${{ steps.secret-scan.outcome == 'success' && steps.iso-validation.outcome == 'success' && steps.qemu-test.outcome == 'success' && steps.runtime-evidence.outcome == 'success' && steps.artifact-integrity.outcome == 'success' && steps.artifact-binding.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: lxos-evidence-${{ steps.meta.outputs.version }}-amd64-${{ steps.meta.outputs.short }}-${{ steps.meta.outputs.date }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          name: ${{ steps.meta.outputs.evidence_artifact }}
           path: |
-            build/iso/*.iso
-            build/iso/*.sha256
+            ${{ steps.iso-path.outputs.path }}
+            ${{ steps.iso-path.outputs.path }}.sha256
             build/iso/build-info.json
             build/iso/package-manifest.json
             build/iso/package-manifest.txt
@@ -940,7 +953,7 @@ jobs:
             --workflow "${{ github.workflow }}" \
             --build-id "$BUILD_ID" \
             --index build/release/artifact-index.json \
-            --expected-iso "build/iso/${{ needs.build-iso.outputs.version }}-amd64.iso"
+            --expected-iso "${{ needs.build-iso.outputs.iso_path }}"
 
       - name: Execute release gate blocking and success paths
         id: path-probe

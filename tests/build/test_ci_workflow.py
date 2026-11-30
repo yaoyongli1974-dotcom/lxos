@@ -183,7 +183,8 @@ def test_artifact_index_globs_are_build_relative() -> None:
     index = next(s for s in steps if s.get("id") == "artifact-index")
     run = str(index.get("run", ""))
     assert "build/iso/*.iso" not in run
-    assert "iso/*.iso" in run
+    assert "iso/${{ steps.iso-path.outputs.name }}" in run
+    assert "iso/${{ steps.iso-path.outputs.name }}.sha256" in run
     assert "release/reproducibility.json" in run
     verify = next(
         s for s in _steps(_workflow()["jobs"]["release-gate"]) if s.get("id") == "artifact-verify"
